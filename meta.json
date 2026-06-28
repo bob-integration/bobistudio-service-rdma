@@ -1,8 +1,9 @@
 {
-  "version": "0.3.0",
+  "version": "0.3.1",
   "published_at": "2026-06-28",
   "changes": {
     "Nouveautés": [
+      "rdma_topology expose le débit live (rx/tx Gb/s) par NIC rdma → affiché sur la Vue d'ensemble réseau",
       "Détection du raccordement RDMA direct (back-to-back) vs switch via LLDP (ensure_lldpd + sonde voisin ; classification par MAC voisin vs MAC des NIC rdma connues)",
       "rdma_topology() : NIC rdma par nœud (ifname/ip/état/voisin) + arêtes direct/switch → représenté dans Réglages → Réseau → Vue d'ensemble (plan RDMA)",
       "Capture du netdev + MAC locale par device IB",

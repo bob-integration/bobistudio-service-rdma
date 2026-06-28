@@ -648,6 +648,7 @@ def rdma_topology():
                     edges.append({"type": "switch", "node_id": nid, "switch": sw, "port": nb.get("port")})
             lst.append({"ifname": d.get("net"), "ip": ipmap.get(d.get("net")),
                         "state": d.get("state"), "rate_gbps": d.get("rate_gbps"),
+                        "rx_gbps": d.get("rx_gbps"), "tx_gbps": d.get("tx_gbps"),
                         "mac": d.get("mac"), "link": link})
         if lst:
             nics_by_node[nid] = lst
