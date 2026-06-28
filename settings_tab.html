@@ -97,9 +97,11 @@ async function rafraichirRdma() {
             if (pb) pb.value = s.rdma_port_base ?? 12000;
             if (pv && s.rdma_default_provider) pv.value = s.rdma_default_provider;
         }
-        if (rl.ok) _rdmaRenderLinks((await rl.json()).links || []);
-        if (rc.ok) { _rdmaContainers = (await rc.json()).containers || await rc.json() || []; _rdmaFillContainers(); }
-        if (rn.ok) _rdmaFillNodes((await rn.json()).nodes || await rn.json() || []);
+        if (rl.ok) { const d = await rl.json(); _rdmaRenderLinks((d && d.links) || []); }
+        // /api/containers renvoie un TABLEAU brut ; /api/nodes renvoie {nodes:[...]}. Lire le body
+        // une seule fois (le re-lire lève une exception → tout le rafraîchissement s'interrompait).
+        if (rc.ok) { const d = await rc.json(); _rdmaContainers = Array.isArray(d) ? d : (d.containers || []); _rdmaFillContainers(); }
+        if (rn.ok) { const d = await rn.json(); _rdmaFillNodes(Array.isArray(d) ? d : (d.nodes || [])); }
     } catch (e) { console.warn('RDMA rafraichir:', e); }
 }
 
