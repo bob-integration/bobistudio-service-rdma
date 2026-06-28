@@ -133,7 +133,10 @@ function _rdmaRenderLinks(links) {
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.kind || '')}</td>
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.provider || '')}:${l.service_port || ''}</td>
             <td style="padding:var(--space-1) var(--space-2)"><span style="color:${COLOR[l.status]||'var(--text-muted)'}">${escapeHtml(stTxt)}</span></td>
-            <td style="padding:var(--space-1) var(--space-2)"><button class="btn btn-sm" onclick="rdmaDelete(${l.id})">Supprimer</button></td>
+            <td style="padding:var(--space-1) var(--space-2);white-space:nowrap">
+                <button class="btn btn-sm" title="Voir le flux répliqué dans le moniteur (le moniteur doit être sur le nœud destination ${l.dst_node_id})"
+                        onclick="rdmaMonitor('${escapeHtml(l.src_flow)}')">📺</button>
+                <button class="btn btn-sm" onclick="rdmaDelete(${l.id})">Supprimer</button></td>
         </tr>`;
     }).join('');
 }
@@ -185,6 +188,15 @@ async function rdmaCreate() {
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.ok) { if (typeof mxlToast === 'function') mxlToast('Lien RDMA créé', 'success'); rafraichirRdma(); }
     else if (typeof mxlToast === 'function') mxlToast(j.error || 'Échec de création', 'error');
+}
+
+function rdmaMonitor(flow) {
+    if (window.MXLMonitor && typeof window.MXLMonitor.send === 'function') {
+        window.MXLMonitor.send(flow, 'RDMA: ' + flow);
+        if (typeof mxlToast === 'function') mxlToast('Moniteur pointé sur ' + flow + ' (doit être sur le nœud destination)', 'info');
+    } else if (typeof mxlToast === 'function') {
+        mxlToast('Moniteur indisponible', 'error');
+    }
 }
 
 async function rdmaDelete(id) {

@@ -1,5 +1,5 @@
 {
-  "version": "0.3.5",
+  "version": "0.3.6",
   "published_at": "2026-06-28",
   "changes": {
     "Corrections": [
@@ -10,6 +10,7 @@
       "Monitoring : n'affiche QUE les devices liés à une NIC de rôle 'rdma' (filtre par netdev). Sur E810 chaque port média exposait un irdma → bruit + faux « ready » ; readiness fiable désormais"
     ],
     "Nouveautés": [
+      "Bouton « 📺 Monitorer » par lien (onglet RDMA) → pointe le moniteur sur le flux répliqué ; le format est résolu depuis le flowDef réel sur le nœud du moniteur (flux orphelin), donc encodage correct",
       "rdma_topology expose le débit live (rx/tx Gb/s) par NIC rdma → affiché sur la Vue d'ensemble réseau",
       "Détection du raccordement RDMA direct (back-to-back) vs switch via LLDP (ensure_lldpd + sonde voisin ; classification par MAC voisin vs MAC des NIC rdma connues)",
       "rdma_topology() : NIC rdma par nœud (ifname/ip/état/voisin) + arêtes direct/switch → représenté dans Réglages → Réseau → Vue d'ensemble (plan RDMA)",
