@@ -1,15 +1,20 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "published_at": "2026-06-28",
   "changes": {
     "Nouveautés": [
+      "Détection du raccordement RDMA direct (back-to-back) vs switch via LLDP (ensure_lldpd + sonde voisin ; classification par MAC voisin vs MAC des NIC rdma connues)",
+      "rdma_topology() : NIC rdma par nœud (ifname/ip/état/voisin) + arêtes direct/switch → représenté dans Réglages → Réseau → Vue d'ensemble (plan RDMA)",
+      "Capture du netdev + MAC locale par device IB",
       "Monitoring RDMA : sampler de santé par nœud (compteurs /sys/class/infiniband) — état du lien, débit RX/TX, erreurs",
       "monitoring_overview() : agrégat liens + readiness + devices par nœud + débit agrégé (route /api/rdma/monitoring)",
       "readiness_for_node() : indicateur « nœud prêt pour le RDMA » (NIC rôle rdma + IP + lien ACTIVE)",
       "Alertes par transition sur les compteurs d'erreurs (rdma_err_alert / rdma_err_threshold)",
       "stats_for_node() fusionné dans node_health → tuile + détail serveur (onglet Serveurs)"
     ],
-    "Corrections": [],
+    "Corrections": [
+      "Monitoring : n'affiche QUE les devices liés à une NIC de rôle 'rdma' (filtre par netdev). Sur E810 chaque port média exposait un irdma → bruit + faux « ready » ; readiness fiable désormais"
+    ],
     "Bugs connus": [
       "Débit par-device seulement (pas par-lien : mxl-fabrics-demo n'expose pas de métriques)",
       "Compteurs IB en unités de 4 octets supposées (convention IB/RoCE) — à confirmer au banc selon le driver",

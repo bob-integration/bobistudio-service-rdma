@@ -375,17 +375,45 @@ def verifier_liens():
 _IB_PROBE = (
     "cd /sys/class/infiniband 2>/dev/null || exit 0; "
     "for dev in *; do [ -d \"$dev\" ] || continue; "
+    "nd=$(ls \"$dev\"/device/net/ 2>/dev/null | head -1); "
     "for p in \"$dev\"/ports/*; do [ -d \"$p\" ] || continue; c=\"$p/counters\"; "
-    "printf 'DEV|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' "
+    "printf 'DEV|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' "
     "\"$dev\" \"$(basename \"$p\")\" "
     "\"$(cat \"$p/state\" 2>/dev/null)\" \"$(cat \"$p/rate\" 2>/dev/null)\" "
     "\"$(cat \"$c/port_rcv_data\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_data\" 2>/dev/null)\" "
     "\"$(cat \"$c/port_rcv_packets\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_packets\" 2>/dev/null)\" "
     "\"$(cat \"$c/port_rcv_errors\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_discards\" 2>/dev/null)\" "
-    "\"$(cat \"$c/excessive_buffer_overrun_errors\" 2>/dev/null)\"; "
+    "\"$(cat \"$c/excessive_buffer_overrun_errors\" 2>/dev/null)\" \"$nd\"; "
     "done; done"
 )
 _ABSENT_RECHECK_S = 300
+
+# Sonde LLDP du voisin d'une interface (rôle rdma) : MAC locale + identité du voisin (chassis/port).
+# Sert à distinguer un raccordement DIRECT (back-to-back, voisin = autre nœud) d'un SWITCH. %IFS% =
+# liste shell-quotée d'ifnames. lldpcli (paquet lldpd) requis ; absent → lignes IF| sans voisin.
+_LLDP_PROBE = (
+    "for IF in %IFS%; do "
+    "mac=$(cat /sys/class/net/$IF/address 2>/dev/null); "
+    "kv=$(lldpcli show neighbors ports \"$IF\" -f keyvalue 2>/dev/null); "
+    "cm=$(printf '%s\\n' \"$kv\" | grep -iE 'chassis.*\\.mac=' | head -1 | sed 's/.*=//'); "
+    "cn=$(printf '%s\\n' \"$kv\" | grep -iE 'chassis.*\\.name=' | head -1 | sed 's/.*=//'); "
+    "pm=$(printf '%s\\n' \"$kv\" | grep -iE 'port.*\\.mac=' | head -1 | sed 's/.*=//'); "
+    "pd=$(printf '%s\\n' \"$kv\" | grep -iE 'port.*\\.(descr|ifname)=' | head -1 | sed 's/.*=//'); "
+    "printf 'IF|%s|%s|%s|%s|%s|%s\\n' \"$IF\" \"$mac\" \"$cm\" \"$cn\" \"$pm\" \"$pd\"; "
+    "done"
+)
+
+
+def ensure_lldpd(node):
+    """Installe + démarre lldpd sur le nœud (best-effort, idempotent) pour la détection de voisin
+    (direct vs switch). No-op si déjà présent. Retourne (ok, msg)."""
+    cmd = ("command -v lldpcli >/dev/null 2>&1 || "
+           "(DEBIAN_FRONTEND=noninteractive apt-get install -y -qq lldpd >/dev/null 2>&1); "
+           "systemctl enable --now lldpd >/dev/null 2>&1; "
+           "command -v lldpcli >/dev/null 2>&1 && echo OK || echo ABSENT")
+    rc, out, err = node_driver.host_exec(node, cmd, timeout=120)
+    ok = (rc == 0 and "OK" in (out or ""))
+    return (ok, "lldpd prêt" if ok else (err or out or "échec install lldpd")[:160])
 
 
 def _stats_interval():
@@ -448,9 +476,30 @@ def _mesure_noeud(node):
     """Relevé d'un nœud : liste des ports IB (state/rate/débit delta/erreurs), ou None si pas de
     device RDMA / hôte injoignable. Débit = Δcompteur ; port_*_data en unités de 4 octets (IB)."""
     nid = node["id"]
-    rc, out, _ = node_driver.host_exec(node, _IB_PROBE, timeout=15)
+    # On ne garde QUE les devices liés à une NIC de rôle 'rdma' (sinon, sur E810, chaque port média
+    # expose un irdma → bruit + faux « ready »). Aucune NIC rdma déclarée → aucun device RDMA.
+    rdma_ifs = {(i.get("ifname") or "").strip()
+                for i in db_get_node_interfaces(nid)
+                if (i.get("role") or "") == "rdma" and (i.get("ifname") or "").strip()}
+    if not rdma_ifs:
+        return None
+    ifs_sh = " ".join(shlex.quote(x) for x in sorted(rdma_ifs))
+    rc, out, _ = node_driver.host_exec(node, _IB_PROBE + "\n" + _LLDP_PROBE.replace("%IFS%", ifs_sh), timeout=20)
     if rc != 0:
         return None
+    # Voisins LLDP + MAC locale, par ifname (lignes « IF| »).
+    nb_map = {}
+    for line in (out or "").splitlines():
+        if not line.startswith("IF|"):
+            continue
+        g = line.split("|")
+        if len(g) < 7:
+            continue
+        nb_map[g[1].strip()] = {
+            "mac": (g[2].strip() or None),
+            "neighbor": {"chassis_mac": (g[3].strip() or None), "name": (g[4].strip() or None),
+                         "port_mac": (g[5].strip() or None), "port": (g[6].strip() or None)},
+        }
     now = time.time()
     prev = _prev.get(nid) or {}
     prev_ports = prev.get("ports") or {}
@@ -460,7 +509,10 @@ def _mesure_noeud(node):
         if not line.startswith("DEV|"):
             continue
         f = line.split("|")
-        if len(f) < 12:
+        if len(f) < 13:
+            continue
+        netdev = f[12].strip()
+        if netdev not in rdma_ifs:          # ne garder que le(s) port(s) de rôle rdma
             continue
         dev, port = f[1], f[2]
         rcv, xmit = _to_int(f[5]), _to_int(f[6])
@@ -475,9 +527,11 @@ def _mesure_noeud(node):
             if d_xmit >= 0:
                 tx_gbps = d_xmit * 4 * 8 / dt / 1e9
         total_err += rerr + xdisc + bovr
-        devices.append({"dev": dev, "port": port, "state": _parse_state(f[3]),
+        nbi = nb_map.get(netdev) or {}
+        devices.append({"dev": dev, "port": port, "net": netdev, "state": _parse_state(f[3]),
                         "rate_gbps": _parse_rate(f[4]),
                         "rx_gbps": round(rx_gbps, 3), "tx_gbps": round(tx_gbps, 3),
+                        "mac": nbi.get("mac"), "neighbor": nbi.get("neighbor"),
                         "errors": {"rcv_errors": rerr, "xmit_discards": xdisc, "buffer_overrun": bovr}})
     if not devices:
         return None
@@ -553,6 +607,51 @@ def monitoring_overview():
     return {"enabled": _enabled(), "links": links, "nodes": nodes_out,
             "totals": {"links_running": running, "links_total": len(links),
                        "throughput_gbps": round(agg_tx, 2)}}
+
+
+def rdma_topology():
+    """Topologie RDMA pour la Vue d'ensemble réseau : par nœud, sa NIC rôle rdma (ifname/ip/état/
+    voisin LLDP) + la CLASSIFICATION du raccordement — direct (back-to-back : le voisin LLDP est un
+    autre nœud) vs switch (voisin = équipement tiers). Lit le cache sampler (pas de SSH au requête).
+    Retourne {nics: {node_id:[...]}, edges:[...], lldp_seen: bool}."""
+    cache = stats_latest()
+    nodes = db_get_nodes() or []
+    # MAC locale (rdma) → node_id : reconnaître un voisin LLDP qui EST un autre nœud (lien direct).
+    mac_node = {}
+    for n in nodes:
+        for d in (cache.get(n["id"]) or {}).get("devices") or []:
+            if d.get("mac"):
+                mac_node[d["mac"].lower()] = n["id"]
+    name_of = {n["id"]: (n.get("name") or n.get("host")) for n in nodes}
+    nics_by_node, edges, seen, lldp_seen = {}, [], set(), False
+    for n in nodes:
+        nid = n["id"]
+        ipmap = {(i.get("ifname") or ""): i.get("ip_cidr")
+                 for i in db_get_node_interfaces(nid) if (i.get("role") or "") == "rdma"}
+        lst = []
+        for d in (cache.get(nid) or {}).get("devices") or []:
+            nb = d.get("neighbor") or {}
+            nb_macs = [m for m in (nb.get("port_mac"), nb.get("chassis_mac")) if m]
+            link = {"type": "unknown", "peer_node_id": None, "label": None}
+            if nb_macs:
+                lldp_seen = True
+                peer = next((mac_node[m.lower()] for m in nb_macs if m.lower() in mac_node), None)
+                if peer is not None and peer != nid:
+                    link = {"type": "direct", "peer_node_id": peer, "label": name_of.get(peer)}
+                    key = tuple(sorted([nid, peer]))
+                    if key not in seen:
+                        seen.add(key)
+                        edges.append({"type": "direct", "a": key[0], "b": key[1]})
+                else:
+                    sw = nb.get("name") or nb_macs[0]
+                    link = {"type": "switch", "peer_node_id": None, "label": sw}
+                    edges.append({"type": "switch", "node_id": nid, "switch": sw, "port": nb.get("port")})
+            lst.append({"ifname": d.get("net"), "ip": ipmap.get(d.get("net")),
+                        "state": d.get("state"), "rate_gbps": d.get("rate_gbps"),
+                        "mac": d.get("mac"), "link": link})
+        if lst:
+            nics_by_node[nid] = lst
+    return {"nics": nics_by_node, "edges": edges, "lldp_seen": lldp_seen}
 
 
 # ─── Routes (auto-enregistrées par core_plugins.register_all_routes) ───────────
