@@ -24,9 +24,27 @@
       "options": ["verbs", "tcp", "efa"],
       "label": "Provider libfabric par défaut",
       "help": "verbs = RoCEv2/InfiniBand (matériel RDMA), tcp = repli logiciel, efa = AWS."
+    },
+    "rdma_stats_interval_s": {
+      "type": "int",
+      "default": 10,
+      "label": "Intervalle d'échantillonnage des stats (s)",
+      "help": "Période de relevé des compteurs RDMA par nœud (débit/erreurs) pour le Monitoring."
+    },
+    "rdma_err_alert": {
+      "type": "bool",
+      "default": true,
+      "label": "Alertes sur erreurs RDMA",
+      "help": "Lève une alerte quand les compteurs d'erreurs de transport progressent au-delà du seuil."
+    },
+    "rdma_err_threshold": {
+      "type": "int",
+      "default": 100,
+      "label": "Seuil d'erreurs (par intervalle)",
+      "help": "Nombre d'erreurs supplémentaires entre deux relevés au-delà duquel une alerte est levée."
     }
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "order": 4,
   "description": "Réplication de flux MXL inter-nœuds via mxl-fabrics (béta MXL v1.1.0-beta-1, libfabric / RoCEv2). Un flux produit sur un nœud est répliqué dans le domaine MXL d'un autre nœud par RDMA, sans aller-retour ST 2110."
 }

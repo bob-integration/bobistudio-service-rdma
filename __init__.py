@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 
-from app.database import (db_get_container, db_get_node, db_get_node_interfaces,
+from app.database import (db_get_container, db_get_node, db_get_nodes, db_get_node_interfaces,
                           db_add_rdma_link, db_get_rdma_link, db_list_rdma_links,
                           db_update_rdma_link, db_delete_rdma_link, db_add_alert)
 from app import node_driver
@@ -52,6 +52,13 @@ CONTAINER_DOMAIN = "/dev/shm/mxl"
 TARGET_INFO_TIMEOUT_S = 25
 # Repli si le réglage rdma_port_base est absent.
 _PORT_BASE_DEFAULT = 12000
+
+# ─── État du sampler de stats RDMA (process orchestrateur, comme app/gpu.py) ──
+_stats = {}          # node_id -> {"devices":[...], "ts":...} (dernier relevé, fusionné node_health)
+_prev = {}           # node_id -> {"ports": {(dev,port): {rcv,xmit,...}}, "ts":...} (pour le delta débit)
+_absent = {}         # node_id -> monotone du dernier constat « pas de device RDMA » (re-sonde espacée)
+_err_alert_state = {}  # node_id -> total d'erreurs au dernier échantillon (alerte par transition)
+_stats_sample_m = 0.0  # throttle global
 
 
 def _enabled():
@@ -362,6 +369,192 @@ def verifier_liens():
                          f"target={st['target']}, initiator={st['initiator']}", "error")
 
 
+# ─── Sampler de santé RDMA par nœud (modèle app/gpu.py) ───────────────────────
+# Sonde hôte : énumère /sys/class/infiniband/*/ports/* et émet une ligne « DEV|… » par port
+# (state, rate, compteurs). Délimiteur « | » car state/rate contiennent espaces/parenthèses.
+_IB_PROBE = (
+    "cd /sys/class/infiniband 2>/dev/null || exit 0; "
+    "for dev in *; do [ -d \"$dev\" ] || continue; "
+    "for p in \"$dev\"/ports/*; do [ -d \"$p\" ] || continue; c=\"$p/counters\"; "
+    "printf 'DEV|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' "
+    "\"$dev\" \"$(basename \"$p\")\" "
+    "\"$(cat \"$p/state\" 2>/dev/null)\" \"$(cat \"$p/rate\" 2>/dev/null)\" "
+    "\"$(cat \"$c/port_rcv_data\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_data\" 2>/dev/null)\" "
+    "\"$(cat \"$c/port_rcv_packets\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_packets\" 2>/dev/null)\" "
+    "\"$(cat \"$c/port_rcv_errors\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_discards\" 2>/dev/null)\" "
+    "\"$(cat \"$c/excessive_buffer_overrun_errors\" 2>/dev/null)\"; "
+    "done; done"
+)
+_ABSENT_RECHECK_S = 300
+
+
+def _stats_interval():
+    try:
+        return int(_settings.get("rdma_stats_interval_s") or 10)
+    except (TypeError, ValueError):
+        return 10
+
+
+def _err_alert_enabled():
+    return bool(_settings.get("rdma_err_alert"))
+
+
+def _err_threshold():
+    try:
+        return int(_settings.get("rdma_err_threshold") or 100)
+    except (TypeError, ValueError):
+        return 100
+
+
+def _to_int(s):
+    try:
+        return int((s or "").strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_state(s):
+    # « 4: ACTIVE » → « ACTIVE » ; « 1: DOWN » → « DOWN ».
+    s = (s or "").strip()
+    return s.split(":")[-1].strip() if s else ""
+
+
+def _parse_rate(s):
+    # « 100 Gb/sec (4X EDR) » → 100 (Gb/s nominal). 0 si illisible.
+    s = (s or "").strip()
+    try:
+        return int(float(s.split()[0])) if s else 0
+    except (ValueError, IndexError):
+        return 0
+
+
+def _maybe_alert_errors(node, total_err):
+    """Alerte par TRANSITION (modèle membw) quand les compteurs d'erreurs progressent au-delà du
+    seuil entre deux échantillons. Le 1er échantillon sert de référence (pas d'alerte)."""
+    if not _err_alert_enabled():
+        return
+    nid = node["id"]
+    prev = _err_alert_state.get(nid)
+    _err_alert_state[nid] = total_err
+    if prev is None:
+        return
+    delta = total_err - prev
+    if delta > _err_threshold():
+        db_add_alert(f"RDMA {node.get('name') or node.get('host')} : +{delta} erreurs de "
+                     f"transport (congestion / câblage ?)", "warning")
+
+
+def _mesure_noeud(node):
+    """Relevé d'un nœud : liste des ports IB (state/rate/débit delta/erreurs), ou None si pas de
+    device RDMA / hôte injoignable. Débit = Δcompteur ; port_*_data en unités de 4 octets (IB)."""
+    nid = node["id"]
+    rc, out, _ = node_driver.host_exec(node, _IB_PROBE, timeout=15)
+    if rc != 0:
+        return None
+    now = time.time()
+    prev = _prev.get(nid) or {}
+    prev_ports = prev.get("ports") or {}
+    dt = (now - prev["ts"]) if prev.get("ts") else 0
+    devices, cur_ports, total_err = [], {}, 0
+    for line in (out or "").splitlines():
+        if not line.startswith("DEV|"):
+            continue
+        f = line.split("|")
+        if len(f) < 12:
+            continue
+        dev, port = f[1], f[2]
+        rcv, xmit = _to_int(f[5]), _to_int(f[6])
+        rerr, xdisc, bovr = _to_int(f[9]), _to_int(f[10]), _to_int(f[11])
+        key = "%s/%s" % (dev, port)
+        cur_ports[key] = {"rcv": rcv, "xmit": xmit}
+        rx_gbps = tx_gbps = 0.0
+        if dt and key in prev_ports:
+            d_rcv, d_xmit = rcv - prev_ports[key]["rcv"], xmit - prev_ports[key]["xmit"]
+            if d_rcv >= 0:
+                rx_gbps = d_rcv * 4 * 8 / dt / 1e9
+            if d_xmit >= 0:
+                tx_gbps = d_xmit * 4 * 8 / dt / 1e9
+        total_err += rerr + xdisc + bovr
+        devices.append({"dev": dev, "port": port, "state": _parse_state(f[3]),
+                        "rate_gbps": _parse_rate(f[4]),
+                        "rx_gbps": round(rx_gbps, 3), "tx_gbps": round(tx_gbps, 3),
+                        "errors": {"rcv_errors": rerr, "xmit_discards": xdisc, "buffer_overrun": bovr}})
+    if not devices:
+        return None
+    _prev[nid] = {"ports": cur_ports, "ts": now}
+    _maybe_alert_errors(node, total_err)
+    return {"devices": devices, "ts": now}
+
+
+def echantillonner_stats_all(force=False):
+    """Échantillonne la santé RDMA de chaque nœud (throttlé `rdma_stats_interval_s`, défaut 10 s).
+    Appelée depuis `surveillance`. Nœuds sans device RDMA mis en quarantaine (re-sonde ~300 s)."""
+    global _stats_sample_m
+    interval = _stats_interval()
+    now_m = time.monotonic()
+    if not force and (now_m - _stats_sample_m) < interval:
+        return
+    _stats_sample_m = now_m
+    for n in (db_get_nodes() or []):
+        nid, host = n.get("id"), n.get("host")
+        if nid is None or not host:
+            continue
+        if not force and nid in _absent and (now_m - _absent[nid]) < _ABSENT_RECHECK_S:
+            continue
+        res = _mesure_noeud(n)
+        if res:
+            _absent.pop(nid, None)
+            _stats[nid] = res
+        else:
+            _absent[nid] = now_m
+            _stats.pop(nid, None)
+            _prev.pop(nid, None)
+
+
+def stats_latest():
+    """{node_id -> {devices:[...], ts}} pour les nœuds porteurs d'un device RDMA."""
+    return dict(_stats)
+
+
+def stats_for_node(node_id):
+    """Relevé RDMA d'un nœud (fusionné dans node_health). {devices:[],...} si rien/inconnu."""
+    return _stats.get(node_id) or {"devices": [], "ts": None}
+
+
+def readiness_for_node(node_id):
+    """« Ce nœud est-il prêt pour le RDMA ? » : interface de rôle 'rdma' avec IP + au moins un
+    device IB à l'état ACTIVE. Marche sans lien actif. Retourne {ready, reasons, addr, devices}."""
+    reasons = []
+    addr = _rdma_addr_for_node(node_id)
+    if not addr:
+        reasons.append("aucune interface de rôle 'rdma' avec IP")
+    devs = (_stats.get(node_id) or {}).get("devices") or []
+    active = [d for d in devs if str(d.get("state", "")).upper() == "ACTIVE"]
+    if not devs:
+        reasons.append("aucun device RDMA détecté")
+    elif not active:
+        reasons.append("device RDMA présent mais lien non ACTIVE")
+    return {"ready": bool(addr and active), "reasons": reasons, "addr": addr, "devices": devs}
+
+
+def monitoring_overview():
+    """Agrégat pour l'onglet RDMA + le badge Vue d'ensemble : liens (avec liveness), readiness +
+    devices par nœud, et totaux (liens running, débit TX agrégé = égress de réplication)."""
+    links = liste_liens(with_status=True)
+    nodes_out, agg_tx = [], 0.0
+    for n in (db_get_nodes() or []):
+        r = readiness_for_node(n["id"])
+        for d in r["devices"]:
+            agg_tx += d.get("tx_gbps") or 0.0
+        nodes_out.append({"node_id": n["id"], "name": n.get("name") or n.get("host"),
+                          "ready": r["ready"], "reasons": r["reasons"],
+                          "addr": r["addr"], "devices": r["devices"]})
+    running = sum(1 for l in links if l.get("status") == "running")
+    return {"enabled": _enabled(), "links": links, "nodes": nodes_out,
+            "totals": {"links_running": running, "links_total": len(links),
+                       "throughput_gbps": round(agg_tx, 2)}}
+
+
 # ─── Routes (auto-enregistrées par core_plugins.register_all_routes) ───────────
 def register_routes(bp):
     from flask import request, jsonify
@@ -371,6 +564,11 @@ def register_routes(bp):
     @require_login
     def rdma_links_list():
         return jsonify({"ok": True, "links": liste_liens(with_status=True)})
+
+    @bp.route("/api/rdma/monitoring", methods=["GET"])
+    @require_login
+    def rdma_monitoring():
+        return jsonify(monitoring_overview())
 
     @bp.route("/api/rdma/links", methods=["POST"])
     @require_perm("containers.deploy")
