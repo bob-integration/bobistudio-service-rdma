@@ -1,5 +1,5 @@
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "published_at": "2026-06-28",
   "changes": {
     "Corrections": [
@@ -10,6 +10,7 @@
       "Monitoring : n'affiche QUE les devices liés à une NIC de rôle 'rdma' (filtre par netdev). Sur E810 chaque port média exposait un irdma → bruit + faux « ready » ; readiness fiable désormais"
     ],
     "Nouveautés": [
+      "Câblage inter-nœud TRANSPARENT : ensure_cable_link/release_cable_link (auto_cable) — câbler un producteur d'un nœud vers un consommateur d'un autre crée/supprime le lien RDMA automatiquement (dédup par flux+nœud). demarrer_replication(auto=) bypass le gate. Plus de sources synthétiques sur la page Câbles.",
       "Flux répliqué = SOURCE de câblage sur le nœud destination : sources_repliquees() + nœud source synthétique dans /api/home/summary → câblable/monitorable depuis la page Câbles (flow_format persisté à l'établissement)",
       "Bouton « 📺 Monitorer » par lien (onglet RDMA) → pointe le moniteur sur le flux répliqué ; le format est résolu depuis le flowDef réel sur le nœud du moniteur (flux orphelin), donc encodage correct",
       "rdma_topology expose le débit live (rx/tx Gb/s) par NIC rdma → affiché sur la Vue d'ensemble réseau",

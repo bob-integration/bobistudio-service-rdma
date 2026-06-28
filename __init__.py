@@ -277,11 +277,13 @@ def _fabrics_spec(name, image, node, argv, devices):
 
 
 # ─── API publique (appelée par les routes + la surveillance) ───────────────────
-def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=None):
+def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=None, auto=False):
     """Crée un lien RDMA : réplique `src_flow` (produit par le conteneur `src_vmid`) vers
     `dst_node_id`. Retourne (True, link_id) ou (False, message). Le travail réseau se fait dans
-    un thread (modèle des routes) ; le statut passe pending → running | error."""
-    if not _enabled():
+    un thread (modèle des routes) ; le statut passe pending → running | error.
+    `auto=True` (câblage inter-nœud automatique) : bypass du gate rdma_enabled (action explicite de
+    l'utilisateur) et marque le lien auto_cable=1 (auto-supprimé au décâblage)."""
+    if not auto and not _enabled():
         return (False, "service RDMA désactivé (Réglages → Protocoles → RDMA)")
     provider = provider or _default_provider()
     c = db_get_container(src_vmid)
@@ -304,9 +306,40 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
     kind = kind or _infer_kind(src_flow)
     link_id = db_add_rdma_link(src_node_id, src_flow, dst_node_id, src_vmid=src_vmid,
                                kind=kind, provider=provider, service_port=_alloc_port(),
-                               status="pending")
+                               status="pending", auto_cable=(1 if auto else 0))
     threading.Thread(target=_etablir, args=(link_id,), daemon=True).start()
     return (True, link_id)
+
+
+def ensure_cable_link(src_node_id, src_vmid, shm, dst_node_id, kind="video"):
+    """Garantit un lien RDMA pour un câble INTER-NŒUD (producteur src_node → consommateur dst_node).
+    Dédup : réutilise un lien running/pending même (src_flow, dst_node). Sinon crée (auto=True).
+    Retourne (True, link_id) ou (False, raison). Best-effort — un échec (pas de NIC rdma…) ne doit
+    pas bloquer le câble côté appelant."""
+    try:
+        if int(src_node_id) == int(dst_node_id):
+            return (True, None)                       # même nœud : pas de RDMA
+    except (TypeError, ValueError):
+        return (False, "nœuds invalides")
+    for l in db_list_rdma_links():
+        if (l.get("src_flow") == shm and int(l.get("dst_node_id")) == int(dst_node_id)
+                and l.get("status") in ("running", "pending")):
+            return (True, l["id"])                    # dédup : lien déjà en place
+    return demarrer_replication(src_vmid, shm, dst_node_id, kind=kind, auto=True)
+
+
+def release_cable_link(shm, dst_node_id, still_consumed=False):
+    """Libère le lien RDMA auto d'un câble inter-nœud quand le flux n'a PLUS de consommateur sur le
+    nœud destination (`still_consumed=False`). Ne touche QUE les liens auto_cable=1 (les liens manuels
+    restent). No-op si encore consommé."""
+    if still_consumed:
+        return False
+    for l in db_list_rdma_links():
+        if (l.get("auto_cable") and l.get("src_flow") == shm
+                and int(l.get("dst_node_id")) == int(dst_node_id)):
+            arreter_replication(l["id"])
+            return True
+    return False
 
 
 def _etablir(link_id):
