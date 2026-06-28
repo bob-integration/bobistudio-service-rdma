@@ -30,6 +30,7 @@ memlock=-1`. EXTENSION DU CONTRAT AGENT (cf. NODE_AGENT.md §4.4).
 """
 
 import base64
+import json
 import logging
 import os
 import shlex
@@ -184,6 +185,29 @@ def _source_flow_def(node, flow):
     return s if s.startswith("{") else None
 
 
+def _fmt_from_flow_def(d):
+    """{w,h,chroma,bit_depth,scan,field_order,fps} depuis un flowDef MXL (dict). Chroma déduit du
+    sous-échantillonnage Cb vs Y. None si pas de dimensions. Sert à exposer le flux répliqué comme
+    source de câblage (produces[].format) sur le nœud destination."""
+    if not isinstance(d, dict):
+        return None
+    comps = {c.get("name"): c for c in (d.get("components") or [])}
+    y, cb = comps.get("Y") or {}, comps.get("Cb") or {}
+    w = int(y.get("width") or d.get("frame_width") or 0)
+    h = int(y.get("height") or d.get("frame_height") or 0)
+    if not (w and h):
+        return None
+    cw, ch = int(cb.get("width") or w), int(cb.get("height") or h)
+    chroma = "444" if (cw == w and ch == h) else "420" if (cw * 2 == w and ch * 2 == h) else "422"
+    im = str(d.get("interlace_mode") or "progressive")
+    gr = d.get("grain_rate") or {}
+    num, den = gr.get("numerator"), gr.get("denominator") or 1
+    return {"width": w, "height": h, "chroma": chroma, "bit_depth": int(y.get("bit_depth") or 8),
+            "scan": "p" if im.startswith("progressive") else "i",
+            "field_order": "tff" if "tff" in im else ("bff" if "bff" in im else ""),
+            "fps": (str(num) if den == 1 else "%s/%s" % (num, den)) if num else ""}
+
+
 # ─── IO fichiers hôte (via agent) ─────────────────────────────────────────────
 def _host_path(node, fname):
     return (node.get("mxl_mount") or "/dev/shm").rstrip("/") + "/" + fname
@@ -307,6 +331,10 @@ def _etablir(link_id):
         # flux source (source de vérité : dims/grain exacts) ; repli sur la reconstruction sinon.
         flow_json = _source_flow_def(src_node, flow) or _build_flow_json(flow, kind)
         _host_write(dst_node, flow_file, flow_json)
+        try:                                   # format du flux → exposé comme source de câblage (dst)
+            flow_fmt = _fmt_from_flow_def(json.loads(flow_json))
+        except Exception:
+            flow_fmt = None
 
         # 2) Conteneur TARGET (récepteur) : crée le flux + bind l'endpoint + écrit target-info.
         tgt_argv = ["-d", CONTAINER_DOMAIN, "-f", "/dev/shm/" + flow_file,
@@ -349,7 +377,8 @@ def _etablir(link_id):
             node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
             return _fail(f"démarrage de l'initiator échoué : {r}")
 
-        db_update_rdma_link(link_id, status="running", notes="")
+        db_update_rdma_link(link_id, status="running", notes="",
+                            flow_format=(json.dumps(flow_fmt) if flow_fmt else None))
         db_add_alert(f"Lien RDMA #{link_id} établi : {flow} ({src_node.get('name') or src_node.get('host')}"
                      f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info")
     except Exception as e:  # noqa: BLE001 — remonté en alerte, jamais d'exception au thread
@@ -650,6 +679,25 @@ def monitoring_overview():
     return {"enabled": _enabled(), "links": links, "nodes": nodes_out,
             "totals": {"links_running": running, "links_total": len(links),
                        "throughput_gbps": round(agg_tx, 2)}}
+
+
+def sources_repliquees():
+    """Flux RDMA-répliqués CONSOMMABLES (liens running) → à exposer comme sources de câblage sur leur
+    nœud destination (api_home_summary). Lit la DB uniquement (pas de host_exec). Format depuis
+    flow_format (persisté à l'établissement)."""
+    out = []
+    for l in db_list_rdma_links():
+        if l.get("status") != "running":
+            continue
+        fmt = None
+        if l.get("flow_format"):
+            try:
+                fmt = json.loads(l["flow_format"])
+            except Exception:
+                fmt = None
+        out.append({"link_id": l["id"], "shm": l["src_flow"], "kind": l.get("kind") or "video",
+                    "dst_node_id": l["dst_node_id"], "src_node_id": l["src_node_id"], "format": fmt})
+    return out
 
 
 def rdma_topology():
