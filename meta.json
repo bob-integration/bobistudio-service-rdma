@@ -1,8 +1,9 @@
 {
-  "version": "0.3.4",
+  "version": "0.3.5",
   "published_at": "2026-06-28",
   "changes": {
     "Corrections": [
+      "Transfert de grain en échec (status 8) : le flowDef du target était RECONSTRUIT via monitor._shm_fmt (dims fausses, ex. 640x360 au lieu de 1280x720) → régions de taille ≠ du flux source → mismatch. On lit désormais le flowDef RÉEL du flux source (/dev/shm/mxl/<uuid>.mxl-flow/flow_def.json) et on le passe tel quel au target → correspondance exacte",
       "Initiator sans /dev/infiniband/rdma_cm : charger rdma_ucm (et non rdma_cm seul) crée le nœud rdma_cm, mais via udev de façon ASYNCHRONE → on attend son apparition avant d'énumérer les devices (sinon le conteneur initiator n'avait que les uverbs → rdma_create_id ENOMEM)",
       "Conteneur de réplication : mappe les VRAIS fichiers de devices (/dev/infiniband/rdma_cm + uverbs0..N, énumérés sur le nœud) au lieu du répertoire /dev/infiniband — Docker --device ne récurse pas un répertoire → rdma_create_id ENOMEM / verbs sans données. Corrige l'échec du target",
       "Onglet RDMA : le formulaire « Nouveau lien » restait vide (conteneurs/nœuds) — double lecture du body de /api/containers (tableau brut) qui levait une exception",

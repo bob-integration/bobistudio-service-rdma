@@ -172,6 +172,18 @@ def _build_flow_json(flow, kind):
                              fps_num=fn, fps_den=fd, interlace=_interlace(fmt))
 
 
+def _source_flow_def(node, flow):
+    """flowDef RÉEL du flux source, lu sur le domaine MXL du nœud (/dev/shm/mxl/<uuid>.mxl-flow/
+    flow_def.json). C'est la SOURCE DE VÉRITÉ : le target doit créer un flux IDENTIQUE (mêmes dims/
+    grain) sinon le transfert de grain échoue (mismatch de taille). Préféré à la reconstruction via
+    monitor._shm_fmt (qui peut diverger des dims réelles). None si introuvable → repli reconstruction."""
+    uuid = _bobimxl().flow_id(flow)
+    rc, out, _ = node_driver.host_exec(
+        node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null" % uuid, timeout=10)
+    s = (out or "").strip()
+    return s if s.startswith("{") else None
+
+
 # ─── IO fichiers hôte (via agent) ─────────────────────────────────────────────
 def _host_path(node, fname):
     return (node.get("mxl_mount") or "/dev/shm").rstrip("/") + "/" + fname
@@ -291,8 +303,9 @@ def _etablir(link_id):
         log.warning("RDMA #%s échec : %s", link_id, msg)
 
     try:
-        # 1) flowDef NMOS poussé sur le nœud destination (lu par le target).
-        flow_json = _build_flow_json(flow, kind)
+        # 1) flowDef poussé sur le nœud destination (lu par le target). On lit le flowDef RÉEL du
+        # flux source (source de vérité : dims/grain exacts) ; repli sur la reconstruction sinon.
+        flow_json = _source_flow_def(src_node, flow) or _build_flow_json(flow, kind)
         _host_write(dst_node, flow_file, flow_json)
 
         # 2) Conteneur TARGET (récepteur) : crée le flux + bind l'endpoint + écrit target-info.
