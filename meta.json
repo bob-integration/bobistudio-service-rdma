@@ -1,0 +1,20 @@
+{
+  "version": "0.1.0",
+  "published_at": "2026-06-28",
+  "changes": {
+    "Nouveautés": [
+      "Service RDMA : réplication de flux MXL inter-nœuds via mxl-fabrics (libfabric, provider verbs=RoCEv2 par défaut)",
+      "Broker control-plane : échange hors-bande flowDef ↔ target-info, pilotage des conteneurs mxl-fabrics-demo target/initiator via l'agent-nœud",
+      "Réutilise les builders purs bobimxl (flowDef NMOS + UUIDv5 déterministe) et monitor._shm_fmt (format depuis la DB)",
+      "Routes /api/rdma/links (GET/POST/DELETE) + onglet Réglages → Protocoles → RDMA",
+      "Surveillance : détection de rupture de lien (conteneur HS) → alerte"
+    ],
+    "Corrections": [],
+    "Bugs connus": [
+      "Pas d'auto-restart des conteneurs (target-info couplé) : un lien rompu passe en 'error', à recréer",
+      "Audio/data en best-effort (8ch/48k par défaut) ; vidéo = chemin complet",
+      "Interaction rdma-netns-exclusive (nœuds Mellanox) ↔ conteneur --network host à valider au banc",
+      "verbs sur E810 : RoCE désactivée au runtime pour AF-XDP → NIC de rôle 'rdma' distincte requise"
+    ]
+  }
+}

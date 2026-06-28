@@ -1,0 +1,399 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 BOBI SAS, France
+# Auteur : Cyril Mazouer, pour le compte de BOBI SAS
+# Distribué sous licence GNU GPL v3 (ou ultérieure) ; voir le fichier LICENSE.
+
+"""Service RDMA — réplication de flux MXL inter-nœuds via **mxl-fabrics** (libfabric / RoCEv2).
+
+Le bus MXL est local à un nœud (`/dev/shm/mxl`). La béta MXL v1.1.0-beta-1 ajoute `mxl-fabrics`,
+un framework de réplication de flux inter-hôtes au-dessus de libfabric (providers tcp / verbs=RoCEv2
+/ efa), livré sous forme de l'outil `mxl-fabrics-demo`. Réplication d'UN flux, directionnelle :
+
+  • **target** (récepteur, nœud destination) : crée le flux localement depuis un flowDef NMOS
+    (`-f flow.json`), bind un endpoint fabric (`--node <ip-rdma> --service <port> --provider verbs`)
+    et écrit un **descripteur de connexion** (`--target-info <fichier>`).
+  • **initiator** (émetteur, `-i`, nœud source) : lit son flux local par UUID (`-f <uuid>`), se
+    connecte au descripteur (`--target-info @<fichier>`) et y pousse les grains par RDMA.
+
+Ce service (control-plane) **courtier l'échange hors-bande** (flowDef ↔ target-info) entre les deux
+nœuds via l'agent-nœud, puis pilote les deux conteneurs `mxl-fabrics-demo`. Aucun code MXL n'est
+exécuté in-process : on ne réutilise que les builders PURS de bobimxl (flowDef JSON + UUIDv5
+déterministe), qui ne chargent pas libmxl.
+
+Conteneur de réplication : image runtime du nœud (porte déjà libmxl + l'outil + libfabric),
+`--network host` (RoCE adresse le device verbs, pas le macvlan), `/dev/shm` bind-monté (= même
+domaine MXL que les plugins), `--device /dev/infiniband`, `--cap-add IPC_LOCK`, `--ulimit
+memlock=-1`. EXTENSION DU CONTRAT AGENT (cf. NODE_AGENT.md §4.4).
+
+État cœur (hors-service, comme NMOS) : table `rdma_links` (app/database.py:init_db) + tick
+`verifier_liens()` appelé depuis la boucle surveillance (main.py).
+"""
+
+import base64
+import logging
+import os
+import shlex
+import sys
+import threading
+import time
+
+from app.database import (db_get_container, db_get_node, db_get_node_interfaces,
+                          db_add_rdma_link, db_get_rdma_link, db_list_rdma_links,
+                          db_update_rdma_link, db_delete_rdma_link, db_add_alert)
+from app import node_driver
+from app import monitor as _monitor
+from app import settings as _settings
+
+log = logging.getLogger(__name__)
+
+# Domaine MXL DANS le conteneur (le bind mxl_mount→/dev/shm rend le domaine à /dev/shm/mxl).
+CONTAINER_DOMAIN = "/dev/shm/mxl"
+# Fenêtre d'attente du target-info (le target doit binder l'endpoint et l'écrire).
+TARGET_INFO_TIMEOUT_S = 25
+# Repli si le réglage rdma_port_base est absent.
+_PORT_BASE_DEFAULT = 12000
+
+
+def _enabled():
+    return bool(_settings.get("rdma_enabled"))
+
+
+def _port_base():
+    try:
+        return int(_settings.get("rdma_port_base") or _PORT_BASE_DEFAULT)
+    except (TypeError, ValueError):
+        return _PORT_BASE_DEFAULT
+
+
+def _default_provider():
+    return _settings.get("rdma_default_provider") or "verbs"
+
+
+# ─── bobimxl (builders PURS) ──────────────────────────────────────────────────
+def _bobimxl():
+    """Importe bobimxl (script_templates/) à la demande. On n'appelle QUE des fonctions pures
+    (flow_id / build_*_flow_def) → aucun chargement de libmxl (absente du contrôleur)."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    st = os.path.join(root, "script_templates")
+    if st not in sys.path:
+        sys.path.insert(0, st)
+    import bobimxl
+    return bobimxl
+
+
+# ─── Helpers nœud / interface ─────────────────────────────────────────────────
+def _rdma_addr_for_node(node_id):
+    """Adresse de l'endpoint fabric d'un nœud = IP (sans /CIDR) de sa 1ʳᵉ interface rôle 'rdma'."""
+    for itf in db_get_node_interfaces(node_id):
+        if (itf.get("role") or "") == "rdma" and (itf.get("ip_cidr") or "").strip():
+            return itf["ip_cidr"].split("/")[0].strip()
+    return None
+
+
+def _image_for_node(node):
+    """Image runtime qui porte mxl-fabrics-demo (compute de préférence, sinon média)."""
+    return node.get("compute_image") or node.get("media_image")
+
+
+def _tgt_name(link_id):
+    return f"rdma-tgt-{int(link_id)}"
+
+
+def _ini_name(link_id):
+    return f"rdma-ini-{int(link_id)}"
+
+
+def _alloc_port():
+    """Premier port libre de la plage (parmi les liens existants)."""
+    used = {int(l["service_port"]) for l in db_list_rdma_links() if l.get("service_port")}
+    p = _port_base()
+    while p in used:
+        p += 1
+    return p
+
+
+def _infer_kind(flow):
+    f = (flow or "")
+    if f.endswith("_audio") or "_audio_" in f:
+        return "audio"
+    if "_anc_" in f or f.endswith("_anc"):
+        return "data"
+    return "video"
+
+
+# ─── Construction du flowDef NMOS (target) ────────────────────────────────────
+def _parse_fps(fps):
+    """'25' / '50' / '30000/1001' / '29.97' → (num, den). Défaut 25/1."""
+    s = str(fps or "").strip()
+    try:
+        if "/" in s:
+            n, d = s.split("/", 1)
+            return (int(n), int(d))
+        if s in ("29.97", "59.94", "23.98", "23.976"):
+            return ({"23.98": 24000, "23.976": 24000, "29.97": 30000, "59.94": 60000}[s], 1001)
+        if s:
+            return (int(round(float(s))), 1)
+    except Exception:
+        pass
+    return (25, 1)
+
+
+def _interlace(fmt):
+    scan = str((fmt or {}).get("scan") or "p").lower()
+    if scan.startswith("i") or scan in ("interlaced", "interlaced_tff", "interlaced_bff"):
+        fo = str((fmt or {}).get("field_order") or "").lower()
+        return "interlaced_bff" if "bff" in fo or fo == "bottom" else "interlaced_tff"
+    return "progressive"
+
+
+def _build_flow_json(flow, kind):
+    """flowDef NMOS du flux source (mêmes id/format que le producteur → flux répliqué identique)."""
+    bx = _bobimxl()
+    if kind == "audio":
+        # Best-effort : 8ch/48k par défaut (schéma audio du projet). À affiner si le producteur
+        # déclare d'autres dimensions (extension future).
+        return bx.build_audio_flow_def(flow, channels=8, sample_rate=48000)
+    if kind == "data":
+        return bx.build_data_flow_def(flow)
+    fmt = _monitor._shm_fmt(flow) or {}
+    w = int(fmt.get("w") or 1920)
+    h = int(fmt.get("h") or 1080)
+    fn, fd = _parse_fps(fmt.get("fps"))
+    return bx.build_flow_def(flow, w, h,
+                             chroma=str(fmt.get("chroma") or "422"),
+                             bit_depth=int(fmt.get("bit_depth") or 10),
+                             fps_num=fn, fps_den=fd, interlace=_interlace(fmt))
+
+
+# ─── IO fichiers hôte (via agent) ─────────────────────────────────────────────
+def _host_path(node, fname):
+    return (node.get("mxl_mount") or "/dev/shm").rstrip("/") + "/" + fname
+
+
+def _host_write(node, fname, content):
+    """Écrit un fichier dans le mxl_mount du nœud (visible à /dev/shm/<fname> dans les conteneurs)."""
+    b64 = base64.b64encode(content.encode()).decode()
+    path = _host_path(node, fname)
+    rc, _, err = node_driver.host_exec(node, f"base64 -d > {shlex.quote(path)}", input_data=b64)
+    if rc != 0:
+        raise RuntimeError(f"écriture {path} sur {node.get('host')} : {err or 'rc %d' % rc}")
+    return path
+
+
+def _host_read(node, fname):
+    rc, out, _ = node_driver.host_exec(node, f"cat {shlex.quote(_host_path(node, fname))} 2>/dev/null || true")
+    return (out or "").strip() if rc == 0 else ""
+
+
+def _host_rm(node, *fnames):
+    paths = " ".join(shlex.quote(_host_path(node, f)) for f in fnames)
+    node_driver.host_exec(node, f"rm -f {paths}")
+
+
+# ─── Conteneur de réplication ─────────────────────────────────────────────────
+def _fabrics_spec(name, image, node, argv):
+    """Spec run_container du conteneur mxl-fabrics-demo. EXTENSION DU CONTRAT AGENT (cf. NODE_AGENT.md) :
+    l'agent doit honorer entrypoint/command (override), network=host, devices, cap_add, ulimits."""
+    return {
+        "name": name,
+        "image": image,
+        "network": "host",                 # RoCE → device verbs/GID, pas le macvlan
+        "privileged": False,
+        "autoremove": False,
+        "restart_policy": "no",            # lifecycle courtier (target-info couplé : pas d'auto-restart)
+        "mounts": [{"host": node.get("mxl_mount") or "/dev/shm", "container": "/dev/shm"}],
+        "entrypoint": "mxl-fabrics-demo",  # remplace l'agent.py de l'image runtime
+        "command": argv,
+        "devices": ["/dev/infiniband"],    # accès aux uverbs (équiv. bind LXC host_ops)
+        "cap_add": ["IPC_LOCK"],           # enregistrement mémoire RDMA épinglée
+        "ulimits": {"memlock": -1},        # pas de plafond memlock (pinning)
+    }
+
+
+# ─── API publique (appelée par les routes + la surveillance) ───────────────────
+def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=None):
+    """Crée un lien RDMA : réplique `src_flow` (produit par le conteneur `src_vmid`) vers
+    `dst_node_id`. Retourne (True, link_id) ou (False, message). Le travail réseau se fait dans
+    un thread (modèle des routes) ; le statut passe pending → running | error."""
+    if not _enabled():
+        return (False, "service RDMA désactivé (Réglages → Protocoles → RDMA)")
+    provider = provider or _default_provider()
+    c = db_get_container(src_vmid)
+    if not c:
+        return (False, "conteneur source introuvable")
+    src_node_id = c.get("node_id")
+    if not src_node_id:
+        return (False, "conteneur source sans nœud (RDMA = chemin Docker uniquement)")
+    if int(src_node_id) == int(dst_node_id):
+        return (False, "source et destination sur le même nœud (réplication RDMA inutile)")
+    src_node, dst_node = db_get_node(src_node_id), db_get_node(dst_node_id)
+    if not dst_node:
+        return (False, "nœud destination introuvable")
+    if not (node_driver.has_agent(src_node) and node_driver.has_agent(dst_node)):
+        return (False, "RDMA requiert l'agent-nœud sur la source ET la destination")
+    if not (_image_for_node(src_node) and _image_for_node(dst_node)):
+        return (False, "image runtime (mxl-fabrics-demo) absente sur un des nœuds")
+    if provider == "verbs" and not (_rdma_addr_for_node(src_node_id) and _rdma_addr_for_node(dst_node_id)):
+        return (False, "interface de rôle 'rdma' manquante (source/destination) pour le provider verbs")
+    kind = kind or _infer_kind(src_flow)
+    link_id = db_add_rdma_link(src_node_id, src_flow, dst_node_id, src_vmid=src_vmid,
+                               kind=kind, provider=provider, service_port=_alloc_port(),
+                               status="pending")
+    threading.Thread(target=_etablir, args=(link_id,), daemon=True).start()
+    return (True, link_id)
+
+
+def _etablir(link_id):
+    """Orchestration effective (thread) : flowDef → target → target-info → initiator."""
+    link = db_get_rdma_link(link_id)
+    if not link:
+        return
+    src_node = db_get_node(link["src_node_id"])
+    dst_node = db_get_node(link["dst_node_id"])
+    flow, kind, port, prov = link["src_flow"], link["kind"], link["service_port"], link["provider"]
+    tgt_addr = _rdma_addr_for_node(link["dst_node_id"]) or ""
+    ini_addr = _rdma_addr_for_node(link["src_node_id"]) or ""
+    flow_file, tinfo_file = f"rdma-{link_id}.flow.json", f"rdma-{link_id}.tinfo"
+
+    def _fail(msg):
+        db_update_rdma_link(link_id, status="error", notes=msg)
+        db_add_alert(f"Lien RDMA #{link_id} ({flow} → {dst_node.get('name') or dst_node.get('host')}) : {msg}", "error")
+        log.warning("RDMA #%s échec : %s", link_id, msg)
+
+    try:
+        # 1) flowDef NMOS poussé sur le nœud destination (lu par le target).
+        flow_json = _build_flow_json(flow, kind)
+        _host_write(dst_node, flow_file, flow_json)
+
+        # 2) Conteneur TARGET (récepteur) : crée le flux + bind l'endpoint + écrit target-info.
+        tgt_argv = ["-d", CONTAINER_DOMAIN, "-f", "/dev/shm/" + flow_file,
+                    "--node", tgt_addr, "--service", str(port), "--provider", prov,
+                    "--target-info", "/dev/shm/" + tinfo_file]
+        ok, r = node_driver.run_container(dst_node, _fabrics_spec(_tgt_name(link_id),
+                                                                  _image_for_node(dst_node), dst_node, tgt_argv))
+        if not ok:
+            return _fail(f"démarrage du target échoué : {r}")
+
+        # 3) Attente du target-info (descripteur de connexion) écrit par le target.
+        tinfo = ""
+        deadline = time.time() + TARGET_INFO_TIMEOUT_S
+        while time.time() < deadline:
+            tinfo = _host_read(dst_node, tinfo_file)
+            if tinfo:
+                break
+            time.sleep(0.5)
+        if not tinfo:
+            logs = " | ".join(node_driver.container_logs(dst_node, _tgt_name(link_id), tail=20))
+            return _fail(f"target-info non produit en {TARGET_INFO_TIMEOUT_S}s (logs target : {logs[:400]})")
+        db_update_rdma_link(link_id, target_info=tinfo)
+
+        # 4) target-info copié sur le nœud source + conteneur INITIATOR (émetteur) qui pousse les grains.
+        _host_write(src_node, tinfo_file, tinfo)
+        uuid = _bobimxl().flow_id(flow)
+        ini_argv = ["-i", "-d", CONTAINER_DOMAIN, "-f", uuid,
+                    "--node", ini_addr, "--service", str(port), "--provider", prov,
+                    "--target-info", "@/dev/shm/" + tinfo_file]
+        ok, r = node_driver.run_container(src_node, _fabrics_spec(_ini_name(link_id),
+                                                                  _image_for_node(src_node), src_node, ini_argv))
+        if not ok:
+            node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+            return _fail(f"démarrage de l'initiator échoué : {r}")
+
+        db_update_rdma_link(link_id, status="running", notes="")
+        db_add_alert(f"Lien RDMA #{link_id} établi : {flow} ({src_node.get('name') or src_node.get('host')}"
+                     f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info")
+    except Exception as e:  # noqa: BLE001 — remonté en alerte, jamais d'exception au thread
+        _fail(str(e))
+
+
+def arreter_replication(link_id):
+    """Détruit les deux conteneurs, nettoie les fichiers hôte et supprime le lien."""
+    link = db_get_rdma_link(link_id)
+    if not link:
+        return False
+    src_node = db_get_node(link["src_node_id"])
+    dst_node = db_get_node(link["dst_node_id"])
+    if dst_node:
+        node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+        _host_rm(dst_node, f"rdma-{link_id}.flow.json", f"rdma-{link_id}.tinfo")
+    if src_node:
+        node_driver.container_action(src_node, _ini_name(link_id), "destroy")
+        _host_rm(src_node, f"rdma-{link_id}.tinfo")
+    db_delete_rdma_link(link_id)
+    return True
+
+
+def statut_lien(link):
+    """Liveness live d'un lien (dict DB) : statut des conteneurs target/initiator."""
+    dst_node = db_get_node(link["dst_node_id"])
+    src_node = db_get_node(link["src_node_id"])
+    t = node_driver.container_status(dst_node, _tgt_name(link["id"])).get("status") if dst_node else "absent"
+    i = node_driver.container_status(src_node, _ini_name(link["id"])).get("status") if src_node else "absent"
+    up = (t == "running" and i == "running")
+    return {"target": t, "initiator": i, "up": up}
+
+
+def liste_liens(with_status=False):
+    """Liens RDMA (DB) + liveness optionnelle (interroge les agents)."""
+    links = db_list_rdma_links()
+    if with_status:
+        for l in links:
+            try:
+                l["live"] = statut_lien(l)
+            except Exception:
+                l["live"] = {"target": "?", "initiator": "?", "up": False}
+    return links
+
+
+def verifier_liens():
+    """Appelé par la boucle surveillance : marque 'error' + alerte les liens running dont un
+    conteneur n'est plus up (pas d'auto-restart : target-info couplé)."""
+    for l in db_list_rdma_links():
+        if l.get("status") != "running":
+            continue
+        try:
+            st = statut_lien(l)
+        except Exception:
+            continue
+        if not st["up"]:
+            db_update_rdma_link(l["id"], status="error",
+                                notes=f"conteneur HS (target={st['target']}, initiator={st['initiator']})")
+            db_add_alert(f"Lien RDMA #{l['id']} ({l['src_flow']}) rompu : "
+                         f"target={st['target']}, initiator={st['initiator']}", "error")
+
+
+# ─── Routes (auto-enregistrées par core_plugins.register_all_routes) ───────────
+def register_routes(bp):
+    from flask import request, jsonify
+    from app.auth import require_login, require_perm
+
+    @bp.route("/api/rdma/links", methods=["GET"])
+    @require_login
+    def rdma_links_list():
+        return jsonify({"ok": True, "links": liste_liens(with_status=True)})
+
+    @bp.route("/api/rdma/links", methods=["POST"])
+    @require_perm("containers.deploy")
+    def rdma_links_create():
+        """Crée un lien : réplique `src_flow` (produit par `src_vmid`) vers `dst_node_id` par RDMA."""
+        d = request.json or {}
+        try:
+            src_vmid = int(d.get("src_vmid"))
+            dst_node_id = int(d.get("dst_node_id"))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "src_vmid et dst_node_id requis"}), 400
+        src_flow = (d.get("src_flow") or "").strip()
+        if not src_flow:
+            return jsonify({"ok": False, "error": "src_flow (nom du flux MXL) requis"}), 400
+        ok, res = demarrer_replication(src_vmid, src_flow, dst_node_id,
+                                       kind=(d.get("kind") or None),
+                                       provider=(d.get("provider") or None))
+        if not ok:
+            return jsonify({"ok": False, "error": res}), 400
+        return jsonify({"ok": True, "link_id": res})
+
+    @bp.route("/api/rdma/links/<int:link_id>", methods=["DELETE"])
+    @require_perm("containers.deploy")
+    def rdma_links_delete(link_id):
+        return (jsonify({"ok": True}) if arreter_replication(link_id)
+                else (jsonify({"ok": False, "error": "lien introuvable"}), 404))
