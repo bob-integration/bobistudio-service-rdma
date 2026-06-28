@@ -203,10 +203,14 @@ def _ib_device_files(node):
     rdma_create_id échoue (ENOMEM) et le provider verbs ne trouve rien. Charge d'abord le module
     `rdma_cm` (idempotent + persistant) — sans lui /dev/infiniband/rdma_cm n'existe pas → l'endpoint
     fabric ne peut pas être créé. Hôte sondé via l'agent."""
-    cmd = ("modprobe rdma_cm 2>/dev/null || true; "
-           "grep -qs '^rdma_cm$' /etc/modules-load.d/bobi-rdma.conf || echo rdma_cm > /etc/modules-load.d/bobi-rdma.conf; "
+    # C'est `rdma_ucm` (et non rdma_cm seul) qui crée le nœud /dev/infiniband/rdma_cm ; sa création
+    # par udev est ASYNCHRONE → on charge le module PUIS on attend l'apparition du nœud avant d'énumérer
+    # (sinon l'énumération rate rdma_cm → conteneur sans rdma_cm → rdma_create_id ENOMEM).
+    cmd = ("modprobe rdma_ucm 2>/dev/null || modprobe rdma_cm 2>/dev/null || true; "
+           "for i in 1 2 3 4 5 6 7 8; do [ -e /dev/infiniband/rdma_cm ] && break; sleep 0.3; done; "
+           "grep -qs '^rdma_ucm$' /etc/modules-load.d/bobi-rdma.conf || printf 'rdma_ucm\\nrdma_cm\\n' > /etc/modules-load.d/bobi-rdma.conf; "
            "ls -1 /dev/infiniband/ 2>/dev/null")
-    rc, out, _ = node_driver.host_exec(node, cmd, timeout=10)
+    rc, out, _ = node_driver.host_exec(node, cmd, timeout=15)
     devs = []
     for line in (out or "").splitlines():
         f = line.strip()
