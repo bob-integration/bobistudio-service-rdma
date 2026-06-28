@@ -197,10 +197,29 @@ def _host_rm(node, *fnames):
     node_driver.host_exec(node, f"rm -f {paths}")
 
 
+def _ib_device_files(node):
+    """Fichiers de devices RDMA à mapper (--device). `/dev/infiniband` est un RÉPERTOIRE : Docker
+    --device ne le récurse PAS → il faut lister les vrais nœuds char (rdma_cm + uverbs0..N) sinon
+    rdma_create_id échoue (ENOMEM) et le provider verbs ne trouve rien. Charge d'abord le module
+    `rdma_cm` (idempotent + persistant) — sans lui /dev/infiniband/rdma_cm n'existe pas → l'endpoint
+    fabric ne peut pas être créé. Hôte sondé via l'agent."""
+    cmd = ("modprobe rdma_cm 2>/dev/null || true; "
+           "grep -qs '^rdma_cm$' /etc/modules-load.d/bobi-rdma.conf || echo rdma_cm > /etc/modules-load.d/bobi-rdma.conf; "
+           "ls -1 /dev/infiniband/ 2>/dev/null")
+    rc, out, _ = node_driver.host_exec(node, cmd, timeout=10)
+    devs = []
+    for line in (out or "").splitlines():
+        f = line.strip()
+        if not f or f in ("by-ibdev", "by-path"):     # sous-répertoires de liens symboliques
+            continue
+        devs.append("/dev/infiniband/" + f)
+    return devs
+
+
 # ─── Conteneur de réplication ─────────────────────────────────────────────────
-def _fabrics_spec(name, image, node, argv):
+def _fabrics_spec(name, image, node, argv, devices):
     """Spec run_container du conteneur mxl-fabrics-demo. EXTENSION DU CONTRAT AGENT (cf. NODE_AGENT.md) :
-    l'agent doit honorer entrypoint/command (override), network=host, devices, cap_add, ulimits."""
+    l'agent honore entrypoint/command (override), network=host, devices, cap_add, ulimits."""
     return {
         "name": name,
         "image": image,
@@ -211,7 +230,7 @@ def _fabrics_spec(name, image, node, argv):
         "mounts": [{"host": node.get("mxl_mount") or "/dev/shm", "container": "/dev/shm"}],
         "entrypoint": "mxl-fabrics-demo",  # remplace l'agent.py de l'image runtime
         "command": argv,
-        "devices": ["/dev/infiniband"],    # accès aux uverbs (équiv. bind LXC host_ops)
+        "devices": devices,                # rdma_cm + uverbs0..N (chaque --device crée le nœud + règle cgroup)
         "cap_add": ["IPC_LOCK"],           # enregistrement mémoire RDMA épinglée
         "ulimits": {"memlock": -1},        # pas de plafond memlock (pinning)
     }
@@ -276,8 +295,11 @@ def _etablir(link_id):
         tgt_argv = ["-d", CONTAINER_DOMAIN, "-f", "/dev/shm/" + flow_file,
                     "--node", tgt_addr, "--service", str(port), "--provider", prov,
                     "--target-info", "/dev/shm/" + tinfo_file]
+        dst_devs = _ib_device_files(dst_node)
+        if not dst_devs:
+            return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud destination")
         ok, r = node_driver.run_container(dst_node, _fabrics_spec(_tgt_name(link_id),
-                                                                  _image_for_node(dst_node), dst_node, tgt_argv))
+                                                                  _image_for_node(dst_node), dst_node, tgt_argv, dst_devs))
         if not ok:
             return _fail(f"démarrage du target échoué : {r}")
 
@@ -300,8 +322,12 @@ def _etablir(link_id):
         ini_argv = ["-i", "-d", CONTAINER_DOMAIN, "-f", uuid,
                     "--node", ini_addr, "--service", str(port), "--provider", prov,
                     "--target-info", "@/dev/shm/" + tinfo_file]
+        src_devs = _ib_device_files(src_node)
+        if not src_devs:
+            node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+            return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud source")
         ok, r = node_driver.run_container(src_node, _fabrics_spec(_ini_name(link_id),
-                                                                  _image_for_node(src_node), src_node, ini_argv))
+                                                                  _image_for_node(src_node), src_node, ini_argv, src_devs))
         if not ok:
             node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
             return _fail(f"démarrage de l'initiator échoué : {r}")
