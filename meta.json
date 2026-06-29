@@ -1,33 +1,24 @@
 {
-  "version": "0.5.0",
-  "published_at": "2026-06-28",
+  "version": "0.6.0",
+  "published_at": "2026-06-29",
   "changes": {
-    "Corrections": [
-      "Transfert de grain en échec (status 8) : le flowDef du target était RECONSTRUIT via monitor._shm_fmt (dims fausses, ex. 640x360 au lieu de 1280x720) → régions de taille ≠ du flux source → mismatch. On lit désormais le flowDef RÉEL du flux source (/dev/shm/mxl/<uuid>.mxl-flow/flow_def.json) et on le passe tel quel au target → correspondance exacte",
-      "Initiator sans /dev/infiniband/rdma_cm : charger rdma_ucm (et non rdma_cm seul) crée le nœud rdma_cm, mais via udev de façon ASYNCHRONE → on attend son apparition avant d'énumérer les devices (sinon le conteneur initiator n'avait que les uverbs → rdma_create_id ENOMEM)",
-      "Conteneur de réplication : mappe les VRAIS fichiers de devices (/dev/infiniband/rdma_cm + uverbs0..N, énumérés sur le nœud) au lieu du répertoire /dev/infiniband — Docker --device ne récurse pas un répertoire → rdma_create_id ENOMEM / verbs sans données. Corrige l'échec du target",
-      "Onglet RDMA : le formulaire « Nouveau lien » restait vide (conteneurs/nœuds) — double lecture du body de /api/containers (tableau brut) qui levait une exception",
-      "Monitoring : n'affiche QUE les devices liés à une NIC de rôle 'rdma' (filtre par netdev). Sur E810 chaque port média exposait un irdma → bruit + faux « ready » ; readiness fiable désormais"
-    ],
     "Nouveautés": [
-      "Câblage inter-nœud TRANSPARENT : ensure_cable_link/release_cable_link (auto_cable) — câbler un producteur d'un nœud vers un consommateur d'un autre crée/supprime le lien RDMA automatiquement (dédup par flux+nœud). demarrer_replication(auto=) bypass le gate. Plus de sources synthétiques sur la page Câbles.",
-      "Flux répliqué = SOURCE de câblage sur le nœud destination : sources_repliquees() + nœud source synthétique dans /api/home/summary → câblable/monitorable depuis la page Câbles (flow_format persisté à l'établissement)",
-      "Bouton « 📺 Monitorer » par lien (onglet RDMA) → pointe le moniteur sur le flux répliqué ; le format est résolu depuis le flowDef réel sur le nœud du moniteur (flux orphelin), donc encodage correct",
-      "rdma_topology expose le débit live (rx/tx Gb/s) par NIC rdma → affiché sur la Vue d'ensemble réseau",
-      "Détection du raccordement RDMA direct (back-to-back) vs switch via LLDP (ensure_lldpd + sonde voisin ; classification par MAC voisin vs MAC des NIC rdma connues)",
-      "rdma_topology() : NIC rdma par nœud (ifname/ip/état/voisin) + arêtes direct/switch → représenté dans Réglages → Réseau → Vue d'ensemble (plan RDMA)",
-      "Capture du netdev + MAC locale par device IB",
-      "Monitoring RDMA : sampler de santé par nœud (compteurs /sys/class/infiniband) — état du lien, débit RX/TX, erreurs",
-      "monitoring_overview() : agrégat liens + readiness + devices par nœud + débit agrégé (route /api/rdma/monitoring)",
-      "readiness_for_node() : indicateur « nœud prêt pour le RDMA » (NIC rôle rdma + IP + lien ACTIVE)",
-      "Alertes par transition sur les compteurs d'erreurs (rdma_err_alert / rdma_err_threshold)",
-      "stats_for_node() fusionné dans node_health → tuile + détail serveur (onglet Serveurs)"
+      "Monitoring RDMA : historique du débit AGRÉGÉ (Rx/Tx Gb/s) par nœud (ring ~15 min) exposé par monitoring_overview → graphiques d'aire Rx ↓ / Tx ↑ par nœud, échelle = capacité du lien (rate_gbps), valeur courante affichée",
+      "Câblage inter-nœud TRANSPARENT : ensure_cable_link/release_cable_link (auto_cable) — câbler un producteur d'un nœud vers un consommateur d'un autre crée/supprime le lien RDMA automatiquement (dédup par flux+nœud)",
+      "Bouton « 📺 Monitorer » par lien (onglet RDMA) ; rdma_topology expose le débit live par NIC rdma (Vue d'ensemble réseau)",
+      "Détection back-to-back vs switch via LLDP (ensure_lldpd + sonde voisin)",
+      "Monitoring RDMA : sampler de santé par nœud (compteurs /sys/class/infiniband) + readiness_for_node + monitoring_overview + alertes par transition sur les compteurs d'erreurs"
+    ],
+    "Corrections": [
+      "Transfert de grain en échec (status 8) : le flowDef du target était RECONSTRUIT (dims fausses) → on lit le flowDef RÉEL du flux source et on le passe tel quel au target",
+      "Initiator sans /dev/infiniband/rdma_cm : rdma_ucm crée le nœud rdma_cm via udev de façon ASYNCHRONE → on attend son apparition avant d'énumérer les devices",
+      "Conteneur de réplication : mappe les VRAIS fichiers de devices (rdma_cm + uverbs0..N) au lieu du répertoire (Docker --device ne récurse pas)",
+      "Monitoring : n'affiche QUE les devices liés à une NIC de rôle 'rdma' (filtre par netdev) → readiness fiable"
     ],
     "Bugs connus": [
-      "Débit par-device seulement (pas par-lien : mxl-fabrics-demo n'expose pas de métriques)",
-      "Compteurs IB en unités de 4 octets supposées (convention IB/RoCE) — à confirmer au banc selon le driver",
-      "Pas d'auto-restart des conteneurs (target-info couplé) : un lien rompu passe en 'error', à recréer",
-      "Interaction rdma-netns-exclusive (nœuds Mellanox) ↔ conteneur --network host à valider au banc"
+      "Débit par-device seulement (mxl-fabrics-demo n'expose pas de métriques par-lien)",
+      "Compteurs IB en unités de 4 octets supposées (convention IB/RoCE) — à confirmer au banc",
+      "Pas d'auto-restart des conteneurs : un lien rompu passe en 'error', à recréer"
     ]
   }
 }

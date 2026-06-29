@@ -37,6 +37,7 @@ import shlex
 import sys
 import threading
 import time
+from collections import deque
 
 from app.database import (db_get_container, db_get_node, db_get_nodes, db_get_node_interfaces,
                           db_add_rdma_link, db_get_rdma_link, db_list_rdma_links,
@@ -56,6 +57,8 @@ _PORT_BASE_DEFAULT = 12000
 
 # ─── État du sampler de stats RDMA (process orchestrateur, comme app/gpu.py) ──
 _stats = {}          # node_id -> {"devices":[...], "ts":...} (dernier relevé, fusionné node_health)
+_stats_hist = {}     # node_id -> deque({t, rx, tx}) : débit RDMA AGRÉGÉ (Gb/s) par nœud, pour les graphes
+_STATS_HIST_MAX = 90 # ~15 min à 10 s
 _prev = {}           # node_id -> {"ports": {(dev,port): {rcv,xmit,...}}, "ts":...} (pour le delta débit)
 _absent = {}         # node_id -> monotone du dernier constat « pas de device RDMA » (re-sonde espacée)
 _err_alert_state = {}  # node_id -> total d'erreurs au dernier échantillon (alerte par transition)
@@ -664,10 +667,16 @@ def echantillonner_stats_all(force=False):
         if res:
             _absent.pop(nid, None)
             _stats[nid] = res
+            devs = res.get("devices") or []
+            rx = round(sum(d.get("rx_gbps") or 0.0 for d in devs), 3)
+            tx = round(sum(d.get("tx_gbps") or 0.0 for d in devs), 3)
+            _stats_hist.setdefault(nid, deque(maxlen=_STATS_HIST_MAX)).append(
+                {"t": res.get("ts") or time.time(), "rx": rx, "tx": tx})
         else:
             _absent[nid] = now_m
             _stats.pop(nid, None)
             _prev.pop(nid, None)
+            _stats_hist.pop(nid, None)
 
 
 def stats_latest():
@@ -705,9 +714,14 @@ def monitoring_overview():
         r = readiness_for_node(n["id"])
         for d in r["devices"]:
             agg_tx += d.get("tx_gbps") or 0.0
+        rx_now = round(sum(d.get("rx_gbps") or 0.0 for d in r["devices"]), 3)
+        tx_now = round(sum(d.get("tx_gbps") or 0.0 for d in r["devices"]), 3)
+        rate = max([d.get("rate_gbps") or 0.0 for d in r["devices"]], default=0.0)
         nodes_out.append({"node_id": n["id"], "name": n.get("name") or n.get("host"),
                           "ready": r["ready"], "reasons": r["reasons"],
-                          "addr": r["addr"], "devices": r["devices"]})
+                          "addr": r["addr"], "devices": r["devices"],
+                          "rate_gbps": rate, "rx_gbps": rx_now, "tx_gbps": tx_now,
+                          "history": list(_stats_hist.get(n["id"]) or [])})
     running = sum(1 for l in links if l.get("status") == "running")
     return {"enabled": _enabled(), "links": links, "nodes": nodes_out,
             "totals": {"links_running": running, "links_total": len(links),
