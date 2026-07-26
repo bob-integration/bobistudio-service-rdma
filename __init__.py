@@ -359,7 +359,7 @@ def _etablir(link_id):
 
     def _fail(msg):
         db_update_rdma_link(link_id, status="error", notes=msg)
-        db_add_alert(f"Lien RDMA #{link_id} ({flow} → {dst_node.get('name') or dst_node.get('host')}) : {msg}", "error")
+        db_add_alert(f"Lien RDMA #{link_id} ({flow} → {dst_node.get('name') or dst_node.get('host')}) : {msg}", "error", kind="net")
         log.warning("RDMA #%s échec : %s", link_id, msg)
 
     try:
@@ -416,7 +416,7 @@ def _etablir(link_id):
         db_update_rdma_link(link_id, status="running", notes="",
                             flow_format=(json.dumps(flow_fmt) if flow_fmt else None))
         db_add_alert(f"Lien RDMA #{link_id} établi : {flow} ({src_node.get('name') or src_node.get('host')}"
-                     f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info")
+                     f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info", kind="net")
     except Exception as e:  # noqa: BLE001 — remonté en alerte, jamais d'exception au thread
         _fail(str(e))
 
@@ -474,7 +474,7 @@ def verifier_liens():
             db_update_rdma_link(l["id"], status="error",
                                 notes=f"conteneur HS (target={st['target']}, initiator={st['initiator']})")
             db_add_alert(f"Lien RDMA #{l['id']} ({l['src_flow']}) rompu : "
-                         f"target={st['target']}, initiator={st['initiator']}", "error")
+                         f"target={st['target']}, initiator={st['initiator']}", "error", kind="net")
 
 
 # ─── Sampler de santé RDMA par nœud (modèle app/gpu.py) ───────────────────────
@@ -577,7 +577,7 @@ def _maybe_alert_errors(node, total_err):
     delta = total_err - prev
     if delta > _err_threshold():
         db_add_alert(f"RDMA {node.get('name') or node.get('host')} : +{delta} erreurs de "
-                     f"transport (congestion / câblage ?)", "warning")
+                     f"transport (congestion / câblage ?)", "warning", node_id=node.get("id"), kind="net")
 
 
 def _mesure_noeud(node):
