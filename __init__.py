@@ -249,6 +249,64 @@ def _replica_flow_def(node, uuid):
 _MXL_UNDEFINED_INDEX = (1 << 64) - 1
 
 
+# Au-delà de ce silence du producteur, la source est considérée MORTE (même seuil que
+# bobimxl.Reader.STALE_MS_DEFAULT : ~250 trames à 50 Hz, aucune source vivante n'est plausible).
+_SOURCE_STALE_MS = 5000.0
+
+
+def _flow_fraicheur(node, uuid):
+    """Âge (ms) de la dernière écriture du flux `uuid` sur `node`, ou None si indéterminable.
+
+    ⚠ **Le répertoire d'un flux MXL SURVIT à la mort de son producteur** (tmpfs) : `test -d`
+    répond « présent » sur un flux que plus personne n'alimente. C'est le piège qui rendait un
+    lien « sain » alors que son producteur avait été DÉTRUIT. Le seul signal qui distingue un flux
+    vivant d'une carcasse, c'est `lastWriteTime` comparé à l'horloge TAI du nœud — exactement le
+    détecteur de génération décrochée de bobimxl.
+
+    ⚠ Les writers AUDIO ne bumpent PAS lastWriteTime : sur un flux non vidéo, cette mesure ne veut
+    rien dire et la fonction rend None (l'appelant retombe alors sur la simple présence).
+
+    Les deux valeurs sont lues dans le MÊME appel distant : comparer un lastWriteTime à une horloge
+    lue par un autre aller-retour ajouterait le RTT à la mesure."""
+    if not (node and uuid):
+        return None
+    cmd = ("python3 -c \"import struct,ctypes\n"
+           "class T(ctypes.Structure): _fields_=[('s',ctypes.c_long),('ns',ctypes.c_long)]\n"
+           "t=T(); ctypes.CDLL('libc.so.6').clock_gettime(11, ctypes.byref(t))\n"
+           "b=open('/dev/shm/mxl/%s.mxl-flow/data','rb').read()\n"
+           "print((t.s*10**9+t.ns - struct.unpack_from('<Q',b,208)[0])//10**6)\" 2>/dev/null || true"
+           % uuid)
+    try:
+        rc, out, _ = node_driver.host_exec(node, cmd, timeout=10)
+    except Exception:
+        return None
+    txt = (out or "").strip()
+    if rc != 0 or not txt:
+        return None
+    try:
+        age = int(txt.split()[0])
+    except (ValueError, IndexError):
+        return None
+    # lastWriteTime nul (jamais écrit, ou writer audio) → l'âge vaut « depuis l'epoch » : aberrant,
+    # on ne conclut RIEN plutôt que de déclarer morte une source qu'on ne sait pas mesurer.
+    return None if age < 0 or age > 10 ** 9 else float(age)
+
+
+def _source_vivante(src_node, flow, kind=None):
+    """La source est-elle VIVANTE — c'est-à-dire présente ET encore alimentée ?
+
+    Remplace la simple présence partout où il s'agit de décider si un lien a un objet : un flux
+    figé depuis des minutes n'est pas une source, c'est une carcasse. Repli sur la présence seule
+    quand la fraîcheur n'est pas mesurable (flux audio/data, en-tête illisible) : on ne dégrade
+    jamais un cas qu'on ne sait pas juger."""
+    if not _source_flow_present(src_node, flow):
+        return False
+    if kind and kind != "video":
+        return True
+    age = _flow_fraicheur(src_node, _bobimxl().flow_id(flow))
+    return True if age is None else age < _SOURCE_STALE_MS
+
+
 def _flow_head(node, uuid):
     """`headIndex` du flux `uuid` sur `node` — index du DERNIER grain commité. None si le flux
     n'existe pas ou si l'en-tête est illisible ; None aussi tant qu'aucun grain n'a été commité
@@ -698,7 +756,7 @@ def verifier_liens():
             if now - _reconcile_ts.get(lid, 0.0) < backoff:
                 continue
             _reconcile_ts[lid] = now                       # throttle sonde ET tentative
-            _source_la = _source_flow_present(src_node, flow)
+            _source_la = _source_vivante(src_node, flow, l.get("kind"))
             if _stall_episode.get(lid, 0) > _STALL_MAX_REETABLIR:
                 # Blocage AVÉRÉ (cf. contrôle (a ter)) : la source produit, le réplica ne bouge pas,
                 # et ré-établir n'y a rien changé. Le relancer en boucle ne ferait que détruire et
@@ -734,7 +792,7 @@ def verifier_liens():
         except Exception:
             continue
         if not st["up"]:
-            if _source_flow_present(src_node, flow):       # source là mais conteneur KO → vrai échec
+            if _source_vivante(src_node, flow, l.get("kind")):  # source vivante mais conteneur KO → vrai échec
                 db_update_rdma_link(lid, status="error",
                                     notes=f"conteneur HS (target={st['target']}, initiator={st['initiator']})")
                 db_add_alert(f"Lien RDMA #{lid} ({flow}) rompu : "
@@ -792,36 +850,39 @@ def verifier_liens():
         if _vu is None or now - _vu[0] >= _PROGRESS_CHECK_INTERVAL_S:
             _src_head = _flow_head(src_node, _uuid)
             _dst_head = _flow_head(_dst_node, _uuid)
-            # (a quater) SOURCE DISPARUE alors que les conteneurs, eux, tournent toujours.
+            # (a quater) SOURCE MORTE alors que les conteneurs, eux, tournent toujours.
             #
-            # Le contrôle de liveness plus haut ne voit que les conteneurs : tant qu'ils sont up,
-            # le lien restait 'running' même quand le producteur avait été DÉTRUIT. Un lien qui
-            # réplique un flux qui n'existe plus n'est pas sain, il est oisif — et l'afficher sain
-            # fait croire à un chemin vivant. Le contrôle de progression (a ter) ne le rattrape pas
-            # NON PLUS, et à raison : source figée + réplica figé, c'est son cas « producteur en
-            # pause », qu'il doit laisser silencieux. D'où cette sonde de PRÉSENCE, qui distingue
-            # « le producteur ne produit pas » (bénin, on ne dit rien) de « le flux n'est plus là »
-            # (le lien n'a plus d'objet).
+            # Le contrôle de liveness plus haut ne voit que les conteneurs de réplication : tant
+            # qu'ils tournent, le lien restait 'running' même quand son producteur avait été
+            # DÉTRUIT. Un lien qui réplique un flux que plus personne n'alimente n'est pas sain,
+            # il est oisif — et l'afficher sain fait croire à un chemin vivant.
             #
-            # Elle ne coûte rien sur le chemin normal : on ne la déclenche que si la tête de la
-            # source est illisible, ce qui est déjà anormal. 'waiting' et non 'error' : rien n'est
-            # cassé, et la réconciliation ré-établira toute seule quand le flux réapparaîtra — un
-            # producteur redéployé repasse donc par ici sans intervention.
-            if _src_head is None and not _source_flow_present(src_node, flow):
-                _progres.pop(lid, None)
-                _stall_episode.pop(lid, None)
-                db_update_rdma_link(lid, status="waiting",
-                                    notes="flux source disparu (producteur supprimé/redéployé) — "
-                                          "en attente de son retour")
-                db_add_alert(f"Lien RDMA #{lid} ({flow}) : le flux source n'existe plus sur "
-                             f"{(src_node or {}).get('name') or '?'} — lien en attente", "info", kind="net")
-                continue
+            # ⚠ Le piège : le répertoire du flux MXL SURVIT à la mort de son producteur (tmpfs).
+            # Une sonde de simple présence (`test -d`) répond donc « présent » sur une carcasse et
+            # ne détecte RIEN. Le seul signal qui tranche, c'est la FRAÎCHEUR (lastWriteTime vs
+            # horloge TAI du nœud) — cf. _source_vivante.
+            #
+            # Ne coûte rien sur le chemin normal : on ne sonde que si la source N'A PAS AVANCÉ
+            # depuis le relevé précédent, ce qui est déjà l'anomalie. 'waiting' et non 'error' :
+            # rien n'est cassé, le lien attend simplement que sa source revienne — et la
+            # réconciliation le ré-établira toute seule à ce moment-là.
             if _src_head is None or _dst_head is None:
                 # Flux absent d'un côté, ou pas encore un seul grain commité : on ne conclut RIEN
                 # (l'établissement vient peut-être de se terminer) et on repart d'un relevé neuf.
                 _progres.pop(lid, None)
             else:
                 _progres[lid] = (now, _src_head, _dst_head)
+                if (_vu is not None and _src_head == _vu[1]
+                        and not _source_vivante(src_node, flow, l.get("kind"))):
+                    _progres.pop(lid, None)
+                    _stall_episode.pop(lid, None)
+                    db_update_rdma_link(lid, status="waiting",
+                                        notes="source éteinte (producteur supprimé ou arrêté) — "
+                                              "en attente de son retour")
+                    db_add_alert(f"Lien RDMA #{lid} ({flow}) : plus aucun producteur n'alimente la "
+                                 f"source sur {(src_node or {}).get('name') or '?'} — lien en attente",
+                                 "info", kind="net")
+                    continue
                 if _vu is not None and _src_head != _vu[1] and _dst_head == _vu[2]:
                     _tentatives = _stall_episode.get(lid, 0)
                     _detail = (f"la source a avancé de {_src_head - _vu[1]} grains, "
