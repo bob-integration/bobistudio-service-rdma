@@ -209,6 +209,27 @@ def _flow_def_diverge(src, dst):
     return any(src.get(k) != dst.get(k) for k in _FLOW_DEF_STRUCT)
 
 
+def _target_info_desync(link_id, src_node, dst_node):
+    """Vrai si l'initiator utilise un target-info qui n'est plus celui publié par le target.
+
+    Le MÊME nom de fichier vit sur les deux nœuds : écrit par le target sur la destination,
+    copié vers la source pour que l'initiator le lise. Une divergence signifie que le target a
+    republié ses clés sans que l'initiator soit rafraîchi — toute écriture distante est alors
+    refusée (« remote access error »). Prudent : si l'un des deux fichiers manque, on ne conclut
+    RIEN (l'établissement est peut-être en cours) et on laisse les autres contrôles décider."""
+    if not (src_node and dst_node):
+        return False
+    nom = "rdma-%d.tinfo" % link_id
+    try:
+        publie = _host_read(dst_node, nom)
+        utilise = _host_read(src_node, nom)
+    except Exception:
+        return False
+    if not publie or not utilise:
+        return False
+    return publie != utilise
+
+
 def _replica_flow_def(node, uuid):
     """flowDef du flux RÉPLIQUÉ sur le nœud destination (dict), ou None s'il n'existe pas."""
     if not uuid:
@@ -468,6 +489,19 @@ def _etablir(link_id):
         node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
         node_driver.container_action(src_node, _ini_name(link_id), "destroy")
 
+        # ⚠ PURGER LE TARGET-INFO DE LA SESSION PRÉCÉDENTE, sur les DEUX nœuds.
+        #
+        # Le target écrit ses clés d'accès mémoire dans ce fichier, et l'étape suivante ATTEND son
+        # apparition avant de démarrer l'initiator. Si le fichier de la session d'avant est encore
+        # là, l'attente est satisfaite par lui INSTANTANÉMENT : on recopie alors des `rkey` mortes
+        # vers l'initiator, qui se connecte normalement puis se voit refuser chaque écriture
+        # (« Received a completion error: remote access error ») avant de sortir en code 0.
+        # La surveillance le relance, relit le même fichier périmé, et la boucle ne se referme
+        # jamais. Aucun journal côté target ne s'en plaint : la réplication est simplement morte.
+        # Ce nettoyage est ce qui rend le ré-établissement RÉELLEMENT réparateur.
+        _host_rm(dst_node, tinfo_file)
+        _host_rm(src_node, tinfo_file)
+
         # 0bis) Source pas encore produite ? → état BÉNIN 'waiting' (pas 'error' : rien n'est cassé
         # côté RDMA, le flux n'existe simplement pas encore). La réconciliation ré-établira dès qu'il
         # apparaît. Évite de démarrer un initiator sur un UUID absent (qui sortirait aussitôt).
@@ -654,6 +688,33 @@ def verifier_liens():
                                     notes="source disparue (producteur arrêté/recréé), en attente de reprise")
                 db_add_alert(f"Lien RDMA #{lid} ({flow}) : source disparue, en attente de reprise",
                              "info", kind="net")
+            continue
+
+        # (a bis) TARGET-INFO PÉRIMÉ — la panne la plus sournoise de la fabrique.
+        #
+        # Le target publie, à chaque démarrage, l'identifiant de son endpoint et les `rkey` des
+        # régions mémoire qu'il ouvre à l'écriture distante. L'initiator les reçoit UNE FOIS, par
+        # copie de fichier, au moment de l'établissement. Si le target redémarre ensuite hors de
+        # notre contrôle — politique de redémarrage Docker, reboot du nœud — il republie des clés
+        # NEUVES, et l'initiator continue d'écrire avec les anciennes.
+        #
+        # Le résultat n'a rien d'un plantage : la connexion RDMA s'établit normalement, les deux
+        # conteneurs tournent, le lien reste « running », aucun journal ne se plaint côté target.
+        # Seul l'initiator émet un « Received a completion error: remote access error » avant de
+        # sortir en code 0 — et la surveillance le relance aussitôt avec le MÊME fichier périmé.
+        # Boucle indéfinie, réplication morte, zéro trame chez les consommateurs.
+        # Constaté en production : dl360-1 -> dell-1 transportait, dell-1 -> dl360-1 non, pendant
+        # des heures, sans qu'aucun indicateur ne l'indique.
+        #
+        # Le contrôle est exact et coûte deux lectures de fichier : ce que le target a ÉCRIT sur
+        # sa machine doit être octet pour octet ce que l'initiator LIT sur la sienne.
+        _dst_node = db_get_node(l["dst_node_id"])
+        if _target_info_desync(lid, src_node, _dst_node):
+            db_add_alert(f"Lien RDMA #{lid} ({flow}) : clés d'accès mémoire périmées "
+                         f"(le récepteur a redémarré et republié les siennes) — ré-établissement",
+                         "warning", kind="net")
+            db_update_rdma_link(lid, status="pending", notes="target-info périmé : ré-établissement…")
+            _launch_etablir(lid)
             continue
 
         # (b) Propagation de format : le flowDef réel du flux source fait foi. Throttlé.
