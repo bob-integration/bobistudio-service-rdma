@@ -792,6 +792,30 @@ def verifier_liens():
         if _vu is None or now - _vu[0] >= _PROGRESS_CHECK_INTERVAL_S:
             _src_head = _flow_head(src_node, _uuid)
             _dst_head = _flow_head(_dst_node, _uuid)
+            # (a quater) SOURCE DISPARUE alors que les conteneurs, eux, tournent toujours.
+            #
+            # Le contrôle de liveness plus haut ne voit que les conteneurs : tant qu'ils sont up,
+            # le lien restait 'running' même quand le producteur avait été DÉTRUIT. Un lien qui
+            # réplique un flux qui n'existe plus n'est pas sain, il est oisif — et l'afficher sain
+            # fait croire à un chemin vivant. Le contrôle de progression (a ter) ne le rattrape pas
+            # NON PLUS, et à raison : source figée + réplica figé, c'est son cas « producteur en
+            # pause », qu'il doit laisser silencieux. D'où cette sonde de PRÉSENCE, qui distingue
+            # « le producteur ne produit pas » (bénin, on ne dit rien) de « le flux n'est plus là »
+            # (le lien n'a plus d'objet).
+            #
+            # Elle ne coûte rien sur le chemin normal : on ne la déclenche que si la tête de la
+            # source est illisible, ce qui est déjà anormal. 'waiting' et non 'error' : rien n'est
+            # cassé, et la réconciliation ré-établira toute seule quand le flux réapparaîtra — un
+            # producteur redéployé repasse donc par ici sans intervention.
+            if _src_head is None and not _source_flow_present(src_node, flow):
+                _progres.pop(lid, None)
+                _stall_episode.pop(lid, None)
+                db_update_rdma_link(lid, status="waiting",
+                                    notes="flux source disparu (producteur supprimé/redéployé) — "
+                                          "en attente de son retour")
+                db_add_alert(f"Lien RDMA #{lid} ({flow}) : le flux source n'existe plus sur "
+                             f"{(src_node or {}).get('name') or '?'} — lien en attente", "info", kind="net")
+                continue
             if _src_head is None or _dst_head is None:
                 # Flux absent d'un côté, ou pas encore un seul grain commité : on ne conclut RIEN
                 # (l'établissement vient peut-être de se terminer) et on repart d'un relevé neuf.

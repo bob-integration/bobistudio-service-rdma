@@ -1,7 +1,12 @@
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "published_at": "2026-07-27",
   "changes": {
+    "Sonde de présence de la source (0.8.0)": [
+      "Un lien dont le flux SOURCE a disparu (producteur supprimé ou redéployé) passe désormais en « waiting » au lieu de rester « running ». Le contrôle de liveness ne regardait que les conteneurs de réplication : tant qu'ils tournaient, un lien qui répliquait un flux inexistant s'affichait sain.",
+      "Distinct du contrôle de progression, qui doit rester SILENCIEUX quand la source est simplement en pause (source figée + réplica figé = comportement correct). La sonde distingue « le producteur ne produit pas » de « le flux n'est plus là ».",
+      "Coût nul sur le chemin normal : la sonde ne se déclenche que si la tête de la source est déjà illisible. « waiting » et non « error » — rien n'est cassé, et la réconciliation ré-établit toute seule au retour du flux."
+    ],
     "Nouveautés": [
       "Garde-fou de SANTÉ des liens : la réconciliation compare la PROGRESSION du headIndex du réplica à celle de la source (en-tête mxlFlowRuntimeInfo du flux). Un lien qui transporte zéro grain alors que la source avance ne peut plus rester « running » — il alerte, tente UN ré-établissement, puis passe en « error » sans entretenir de va-et-vient. Source à l'arrêt → réplica figé reste normal et ne déclenche rien",
       "Monitoring RDMA : historique du débit AGRÉGÉ (Rx/Tx Gb/s) par nœud (ring ~15 min) exposé par monitoring_overview → graphiques d'aire Rx ↓ / Tx ↑ par nœud, échelle = capacité du lien (rate_gbps), valeur courante affichée",
