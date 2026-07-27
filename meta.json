@@ -1,8 +1,9 @@
 {
-  "version": "0.6.0",
-  "published_at": "2026-06-29",
+  "version": "0.7.0",
+  "published_at": "2026-07-27",
   "changes": {
     "Nouveautés": [
+      "Garde-fou de SANTÉ des liens : la réconciliation compare la PROGRESSION du headIndex du réplica à celle de la source (en-tête mxlFlowRuntimeInfo du flux). Un lien qui transporte zéro grain alors que la source avance ne peut plus rester « running » — il alerte, tente UN ré-établissement, puis passe en « error » sans entretenir de va-et-vient. Source à l'arrêt → réplica figé reste normal et ne déclenche rien",
       "Monitoring RDMA : historique du débit AGRÉGÉ (Rx/Tx Gb/s) par nœud (ring ~15 min) exposé par monitoring_overview → graphiques d'aire Rx ↓ / Tx ↑ par nœud, échelle = capacité du lien (rate_gbps), valeur courante affichée",
       "Câblage inter-nœud TRANSPARENT : ensure_cable_link/release_cable_link (auto_cable) — câbler un producteur d'un nœud vers un consommateur d'un autre crée/supprime le lien RDMA automatiquement (dédup par flux+nœud)",
       "Bouton « 📺 Monitorer » par lien (onglet RDMA) ; rdma_topology expose le débit live par NIC rdma (Vue d'ensemble réseau)",

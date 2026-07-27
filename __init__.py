@@ -245,6 +245,39 @@ def _replica_flow_def(node, uuid):
         return None
 
 
+# « Pas encore de grain » côté headIndex (flow.h : UINT64_MAX), même valeur que bobimxl.
+_MXL_UNDEFINED_INDEX = (1 << 64) - 1
+
+
+def _flow_head(node, uuid):
+    """`headIndex` du flux `uuid` sur `node` — index du DERNIER grain commité. None si le flux
+    n'existe pas ou si l'en-tête est illisible ; None aussi tant qu'aucun grain n'a été commité
+    (headIndex == MXL_UNDEFINED_INDEX), cas qu'on ne veut surtout pas confondre avec « figé ».
+
+    Lu dans `mxlFlowRuntimeInfo` (flowinfo.h), à l'offset 200 du fichier `data` du flux :
+    headIndex, lastWriteTime, lastReadTime en uint64 petit-boutiste.
+
+    ⚠ Les mtimes de `grains/` ne servent à RIEN pour ça : un writer MXL écrit en mémoire mappée,
+    sans appel système, donc ils ne bougent jamais — ni pour un producteur local, ni sous les
+    écritures RDMA distantes. Cet en-tête est le SEUL endroit qui dise si un flux avance."""
+    if not (node and uuid):
+        return None
+    try:
+        rc, out, _ = node_driver.host_exec(
+            node, "od -An -t u8 -j 200 -N 8 /dev/shm/mxl/%s.mxl-flow/data 2>/dev/null || true"
+                  % shlex.quote(uuid), timeout=10)
+    except Exception:
+        return None
+    txt = (out or "").strip()
+    if rc != 0 or not txt:
+        return None
+    try:
+        head = int(txt.split()[0])
+    except (ValueError, IndexError):
+        return None
+    return None if head == _MXL_UNDEFINED_INDEX else head
+
+
 def _drop_replica_flow(node, uuid):
     """Supprime le flux répliqué sur la destination. Ne vise QUE le dossier du flux concerné —
     jamais un glob sur /dev/shm/mxl, qui emporterait les flux vivants du nœud."""
@@ -420,6 +453,12 @@ _inflight = set()           # link_id dont un thread _etablir tourne DANS ce pro
 _RETRY_INTERVAL_S = 20      # cadence max de reprise d'un lien 'waiting' (sonde de source)
 _ERROR_RETRY_S = 60         # cadence max de reprise d'un vrai 'error' (plus espacée : moins de bruit)
 _FMT_CHECK_INTERVAL_S = 15  # cadence max de la sonde de format d'un lien 'running'
+
+# Sonde de PROGRESSION du réplica (cf. le contrôle (a ter) dans verifier_liens).
+_progres = {}               # link_id -> (monotone, headIndex source, headIndex réplica) du dernier relevé
+_stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
+_PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
+_STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
 
 
 def _launch_etablir(link_id):
@@ -607,6 +646,11 @@ def arreter_replication(link_id):
         node_driver.container_action(src_node, _ini_name(link_id), "destroy")
         _host_rm(src_node, f"rdma-{link_id}.tinfo")
     db_delete_rdma_link(link_id)
+    # Le lien n'existe plus : ses relevés de progression et son épisode de blocage non plus. Sans
+    # ça, un id réattribué à un lien neuf hériterait de l'état du précédent (blocage fantôme).
+    _progres.pop(link_id, None)
+    _stall_episode.pop(link_id, None)
+    _reconcile_ts.pop(link_id, None)
     return True
 
 
@@ -654,7 +698,19 @@ def verifier_liens():
             if now - _reconcile_ts.get(lid, 0.0) < backoff:
                 continue
             _reconcile_ts[lid] = now                       # throttle sonde ET tentative
-            if _source_flow_present(src_node, flow):
+            _source_la = _source_flow_present(src_node, flow)
+            if _stall_episode.get(lid, 0) > _STALL_MAX_REETABLIR:
+                # Blocage AVÉRÉ (cf. contrôle (a ter)) : la source produit, le réplica ne bouge pas,
+                # et ré-établir n'y a rien changé. Le relancer en boucle ne ferait que détruire et
+                # recréer deux conteneurs par minute sans rien réparer. On laisse le lien en
+                # 'error', visible, tant que le producteur est le même.
+                if _source_la:
+                    continue
+                # Le flux source a disparu : producteur arrêté, redéployé, reconfiguré. C'est une
+                # NOUVELLE donne — peut-être justement la correction du défaut. On referme
+                # l'épisode et on laisse la reprise normale retenter à son retour.
+                _stall_episode.pop(lid, None)
+            if _source_la:
                 db_update_rdma_link(lid, status="pending", notes="source disponible : ré-établissement…")
                 db_add_alert(f"Lien RDMA #{lid} ({flow}) : source disponible, "
                              f"ré-établissement automatique", "info", kind="net")
@@ -716,6 +772,59 @@ def verifier_liens():
             db_update_rdma_link(lid, status="pending", notes="target-info périmé : ré-établissement…")
             _launch_etablir(lid)
             continue
+
+        # (a ter) RÉPLICATION À L'ARRÊT — tout est vert et rien ne passe.
+        #
+        # Tous les contrôles précédents portent sur l'INFRASTRUCTURE : conteneurs vivants, clés
+        # mémoire à jour, format cohérent. Aucun ne regarde le seul fait qui compte in fine : le
+        # réplica reçoit-il des grains ? Un initiator peut tourner parfaitement à vide — il s'amorce
+        # sur l'index de grille TAI de l'horloge locale et attend un index qu'un producteur à index
+        # libre n'atteindra JAMAIS — sans un log, sans un code de retour, sans rien. Le lien reste
+        # 'running' et transporte zéro grain. Constaté : le mixer ne s'est jamais répliqué, et un
+        # consommateur genlocké sur ce réplica est resté trois heures à 0 fps sans une alerte.
+        #
+        # Le critère compare à l'INTENTION, pas à un idéal : on n'exige pas du réplica qu'il avance
+        # à la cadence nominale (le réseau et l'ordonnancement font ce qu'ils veulent), on exige
+        # qu'il avance QUAND LA SOURCE AVANCE. Producteur en pause → réplica figé est le
+        # comportement CORRECT, et ne doit rien déclencher.
+        _uuid = _bobimxl().flow_id(flow)
+        _vu = _progres.get(lid)
+        if _vu is None or now - _vu[0] >= _PROGRESS_CHECK_INTERVAL_S:
+            _src_head = _flow_head(src_node, _uuid)
+            _dst_head = _flow_head(_dst_node, _uuid)
+            if _src_head is None or _dst_head is None:
+                # Flux absent d'un côté, ou pas encore un seul grain commité : on ne conclut RIEN
+                # (l'établissement vient peut-être de se terminer) et on repart d'un relevé neuf.
+                _progres.pop(lid, None)
+            else:
+                _progres[lid] = (now, _src_head, _dst_head)
+                if _vu is not None and _src_head != _vu[1] and _dst_head == _vu[2]:
+                    _tentatives = _stall_episode.get(lid, 0)
+                    _detail = (f"la source a avancé de {_src_head - _vu[1]} grains, "
+                               f"le réplica d'aucun")
+                    if _tentatives < _STALL_MAX_REETABLIR:
+                        # Un ré-établissement PEUT réparer (target-info périmé que la comparaison
+                        # octet à octet n'a pas vu, initiator sorti sans le dire). On l'essaie une
+                        # fois, pas davantage : au-delà la cause est ailleurs et le va-et-vient
+                        # détruit/recrée deux conteneurs par minute pour rien.
+                        _stall_episode[lid] = _tentatives + 1
+                        db_add_alert(f"Lien RDMA #{lid} ({flow}) : réplication à l'arrêt "
+                                     f"({_detail}) — ré-établissement", "warning", kind="net")
+                        db_update_rdma_link(lid, status="pending",
+                                            notes="réplication à l'arrêt : ré-établissement…")
+                        _launch_etablir(lid)
+                    else:
+                        _stall_episode[lid] = _STALL_MAX_REETABLIR + 1
+                        db_add_alert(f"Lien RDMA #{lid} ({flow}) : réplication à l'arrêt, "
+                                     f"le ré-établissement n'y a rien changé ({_detail}). Le flux "
+                                     f"répliqué est FIGÉ chez ses consommateurs.", "error", kind="net")
+                        db_update_rdma_link(lid, status="error",
+                                            notes=f"réplication à l'arrêt ({_detail}) — "
+                                                  f"ré-établissement sans effet")
+                    _progres.pop(lid, None)
+                    continue
+                if _vu is not None and _dst_head != _vu[2]:
+                    _stall_episode.pop(lid, None)   # ça transporte : le blocage est derrière nous
 
         # (b) Propagation de format : le flowDef réel du flux source fait foi. Throttlé.
         if now - _reconcile_ts.get(lid, 0.0) < _FMT_CHECK_INTERVAL_S:
