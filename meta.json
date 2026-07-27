@@ -1,7 +1,12 @@
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "published_at": "2026-07-27",
   "changes": {
+    "Détruire un producteur détruit ses liens (0.10.0)": [
+      "La destruction d'un conteneur supprime désormais les liens RDMA dont il était la SOURCE (app/containers.py, même famille anti-orphelin que la libération des cœurs, du GPU et des réservations multicast). Un lien réplique le flux d'un producteur PRÉCIS : celui-ci détruit, le lien n'a plus d'objet — et un conteneur recréé plus tard en est un AUTRE (vmid neuf). Le laisser en attente faisait espérer un retour qui n'aura pas lieu, pendant que deux conteneurs de réplication tournaient à vide sur deux nœuds.",
+      "Suppression en CASCADE, comme la suppression manuelle d'un lien : les consommateurs du flux répliqué sur le nœud destination sont décâblés d'abord, sinon ils restent branchés sur un flux que plus rien n'alimente.",
+      "Ceinture côté réconciliation : un lien dont le conteneur source n'existe plus en base est retiré au tick suivant — rattrape les liens orphelins d'une destruction antérieure à ce mécanisme, ou d'un chemin qui l'aurait contourné."
+    ],
     "La sonde de source mesure la FRAÎCHEUR, pas la présence (0.9.0)": [
       "Correction de la sonde de 0.8.0, qui testait la mauvaise chose : le répertoire d'un flux MXL SURVIT à la mort de son producteur (tmpfs), donc `test -d` répond « présent » sur une carcasse et ne détectait rien. Le seul signal qui tranche est lastWriteTime comparé à l'horloge TAI du nœud (les deux lus dans le MÊME appel distant, sinon le RTT fausse la mesure).",
       "Un lien dont la source n'est plus alimentée depuis 5 s passe en « waiting » — même seuil que bobimxl.Reader. La reprise d'un lien en attente exige désormais une source VIVANTE et non simplement présente : sans ça, un flux figé relancerait le lien en boucle (pending → running → waiting → …).",

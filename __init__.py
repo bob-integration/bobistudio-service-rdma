@@ -501,6 +501,50 @@ def release_cable_link(shm, dst_node_id, still_consumed=False):
     return False
 
 
+def liberer_liens_du_producteur(src_vmid):
+    """Supprime les liens RDMA dont le conteneur `src_vmid` était la SOURCE. Appelé à la
+    DESTRUCTION du conteneur (app/containers.py), au même titre que la libération des cœurs, du
+    GPU ou des réservations multicast.
+
+    Pourquoi supprimer et non laisser en attente : un lien réplique le flux d'un producteur PRÉCIS.
+    Le producteur détruit, le lien n'a plus d'objet — et un conteneur recréé plus tard est un AUTRE
+    conteneur (vmid neuf, configuration éventuellement différente). Le laisser « en attente » ferait
+    espérer un retour qui n'aura pas lieu, et deux conteneurs de réplication continueraient de
+    tourner sur les deux nœuds pour rien.
+
+    En CASCADE, exactement comme la suppression manuelle d'un lien (route DELETE) : les
+    consommateurs du flux répliqué sur le nœud destination sont DÉCÂBLÉS d'abord. Sans ça ils
+    resteraient branchés sur un flux que plus rien n'alimente — l'échec silencieux « qui marche à
+    vide » que le garde-fou de suppression évite déjà dans l'autre sens.
+
+    Best-effort et jamais bloquant : la destruction d'un conteneur ne doit pas échouer parce qu'un
+    nœud distant ne répond pas. Renvoie la liste des ids de liens retirés."""
+    retires = []
+    try:
+        liens = [l for l in db_list_rdma_links() if int(l.get("src_vmid") or 0) == int(src_vmid)]
+    except Exception:
+        return retires
+    for l in liens:
+        lid = l["id"]
+        try:
+            try:
+                from app.routes.cabling import decable_flow_on_node
+                n = decable_flow_on_node(l.get("src_flow"), l.get("dst_node_id"))
+                if n:
+                    log.info("RDMA #%s : producteur %s détruit → %d câble(s) décâblé(s) en cascade",
+                             lid, src_vmid, n)
+            except Exception as e:
+                log.warning("RDMA #%s : décâblage en cascade impossible (%s)", lid, e)
+            arreter_replication(lid)
+            retires.append(lid)
+            db_add_alert(f"Lien RDMA #{lid} ({l.get('src_flow')}) supprimé : son producteur "
+                         f"(conteneur {src_vmid}) a été détruit", "info", kind="net")
+        except Exception as e:
+            log.warning("RDMA #%s : suppression au retrait du producteur %s échouée (%s)",
+                        lid, src_vmid, e)
+    return retires
+
+
 # ─── Réconciliation (boucle surveillance) ─────────────────────────────────────
 # `verifier_liens()` réconcilie l'état DÉCLARÉ (liens DB) et l'état RÉEL (flux source présent,
 # conteneurs vivants, format courant). Deux besoins couverts : (1) un câble créé avant que sa source
@@ -750,6 +794,28 @@ def verifier_liens():
     for l in db_list_rdma_links():
         lid, flow, status = l["id"], l["src_flow"], l.get("status")
         src_node = db_get_node(l["src_node_id"])
+
+        # (0) PRODUCTEUR DISPARU DE LA BASE — le lien n'a plus de propriétaire.
+        #
+        # La destruction d'un conteneur retire elle-même les liens qu'il alimentait
+        # (containers.py → liberer_liens_du_producteur). Ce contrôle est la ceinture : il rattrape
+        # les liens orphelins d'une destruction ANTÉRIEURE à ce mécanisme, ou d'un chemin qui
+        # l'aurait contourné. Sans lui, un lien peut attendre indéfiniment le retour d'une source
+        # qui ne reviendra pas — un conteneur recréé est un AUTRE conteneur — pendant que deux
+        # conteneurs de réplication tournent à vide sur deux nœuds.
+        if l.get("src_vmid") and not db_get_container(l["src_vmid"]):
+            log.info("RDMA #%s : conteneur source %s absent de la base → lien retiré",
+                     lid, l["src_vmid"])
+            db_add_alert(f"Lien RDMA #{lid} ({flow}) supprimé : son conteneur source "
+                         f"({l['src_vmid']}) n'existe plus", "info", kind="net")
+            try:
+                from app.routes.cabling import decable_flow_on_node
+                decable_flow_on_node(flow, l.get("dst_node_id"))
+            except Exception:
+                pass
+            _progres.pop(lid, None); _stall_episode.pop(lid, None)
+            arreter_replication(lid)
+            continue
 
         if status in ("waiting", "error"):
             backoff = _ERROR_RETRY_S if status == "error" else _RETRY_INTERVAL_S
