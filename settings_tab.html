@@ -120,12 +120,14 @@ function _rdmaRenderLinks(links) {
         tbody.innerHTML = '<tr><td colspan="7" class="meta" style="padding:var(--space-1) var(--space-2)">Aucun lien.</td></tr>';
         return;
     }
-    const COLOR = {running: 'var(--status-running-fg)', error: 'var(--status-error-fg)', pending: 'var(--text-muted)'};
+    const COLOR = {running: 'var(--status-running-fg)', error: 'var(--status-error-fg)',
+                   waiting: 'var(--status-warning-fg)', pending: 'var(--text-muted)'};
+    const LABEL = {waiting: 'En attente de la source', error: 'Erreur', pending: 'Établissement…'};
     tbody.innerHTML = links.map(l => {
         const live = l.live || {};
         const stTxt = l.status === 'running'
             ? (live.up ? 'En cours' : `Dégradé (target=${live.target||'?'}, initiator=${live.initiator||'?'})`)
-            : (l.status || '—') + (l.notes ? ' — ' + escapeHtml(l.notes) : '');
+            : (LABEL[l.status] || l.status || '—') + (l.notes ? ' — ' + escapeHtml(l.notes) : '');
         return `<tr style="border-bottom:1px solid var(--border)">
             <td style="padding:var(--space-1) var(--space-2)">${l.id}</td>
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.src_flow)}</td>
@@ -199,9 +201,18 @@ function rdmaMonitor(flow) {
     }
 }
 
-async function rdmaDelete(id) {
-    if (!confirm('Supprimer le lien RDMA #' + id + ' ?')) return;
-    const r = await fetch('/api/rdma/links/' + id, {method: 'DELETE'});
-    if (r.ok) { if (typeof mxlToast === 'function') mxlToast('Lien supprimé', 'success'); rafraichirRdma(); }
+async function rdmaDelete(id, cascade) {
+    if (!cascade && !confirm('Supprimer le lien RDMA #' + id + ' ?')) return;
+    const r = await fetch('/api/rdma/links/' + id + (cascade ? '?cascade=1' : ''), {method: 'DELETE'});
+    if (r.ok) { if (typeof mxlToast === 'function') mxlToast('Lien supprimé', 'success'); rafraichirRdma(); return; }
+    let j = {}; try { j = await r.json(); } catch (e) {}
+    if (r.status === 409 && j.in_use) {
+        if (confirm((j.error || 'Ce lien alimente des câbles.') +
+                    '\n\nLes décâbler ET supprimer le lien ? Ces câbles cesseront de recevoir des données.')) {
+            return rdmaDelete(id, true);   // 2e temps : cascade (décâble puis supprime)
+        }
+        return;
+    }
+    if (typeof mxlToast === 'function') mxlToast(j.error || 'Échec de suppression', 'error');
 }
 </script>

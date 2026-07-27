@@ -310,7 +310,7 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
     link_id = db_add_rdma_link(src_node_id, src_flow, dst_node_id, src_vmid=src_vmid,
                                kind=kind, provider=provider, service_port=_alloc_port(),
                                status="pending", auto_cable=(1 if auto else 0))
-    threading.Thread(target=_etablir, args=(link_id,), daemon=True).start()
+    _launch_etablir(link_id)
     return (True, link_id)
 
 
@@ -345,8 +345,63 @@ def release_cable_link(shm, dst_node_id, still_consumed=False):
     return False
 
 
+# ─── Réconciliation (boucle surveillance) ─────────────────────────────────────
+# `verifier_liens()` réconcilie l'état DÉCLARÉ (liens DB) et l'état RÉEL (flux source présent,
+# conteneurs vivants, format courant). Deux besoins couverts : (1) un câble créé avant que sa source
+# existe échoue à l'établissement puis DOIT démarrer tout seul quand la source arrive ; (2) un
+# changement de format du producteur DOIT se propager (le target a créé un flux aux ANCIENNES dims).
+_reconcile_ts = {}          # link_id -> time.monotonic() de la dernière sonde/tentative (anti-thrash)
+_inflight = set()           # link_id dont un thread _etablir tourne DANS ce process (pending non orphelin)
+_RETRY_INTERVAL_S = 20      # cadence max de reprise d'un lien 'waiting' (sonde de source)
+_ERROR_RETRY_S = 60         # cadence max de reprise d'un vrai 'error' (plus espacée : moins de bruit)
+_FMT_CHECK_INTERVAL_S = 15  # cadence max de la sonde de format d'un lien 'running'
+
+
+def _launch_etablir(link_id):
+    """Lance `_etablir` en thread en marquant le lien in-flight (distingue un 'pending' actif d'un
+    'pending' orphelin laissé par un redémarrage orchestrateur en cours d'établissement)."""
+    _inflight.add(link_id)
+    def _run():
+        try:
+            _etablir(link_id)
+        finally:
+            _inflight.discard(link_id)
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _source_flow_present(src_node, flow):
+    """La source EXISTE-T-ELLE sur le nœud source ? Teste la présence du répertoire de flux MXL
+    (`/dev/shm/mxl/<uuid>.mxl-flow`) — indépendant du type (vidéo/audio/ANC), contrairement à
+    `_source_flow_def` qui ne lit que le flow_def.json (souvent absent en audio/ANC). C'est CE test
+    qui distingue « pas encore de source » (état bénin `waiting`) d'un vrai échec RDMA (`error`)."""
+    if not src_node:
+        return False
+    try:
+        uuid = _bobimxl().flow_id(flow)
+        rc, out, _ = node_driver.host_exec(
+            src_node, "test -d /dev/shm/mxl/%s.mxl-flow && echo y || true" % uuid, timeout=10)
+        return (out or "").strip() == "y"
+    except Exception:
+        return False
+
+
+def _source_available(src_node, flow):
+    """flowDef réel du flux source si présent (pour la propagation de format), sinon None."""
+    try:
+        return _source_flow_def(src_node, flow)
+    except Exception:
+        return None
+
+
+def _fmt_label(f):
+    f = f or {}
+    return (f"{f.get('width')}x{f.get('height')}{f.get('scan') or ''}@{f.get('fps') or '?'}"
+            f" {f.get('bit_depth')}b {f.get('chroma') or ''}").strip()
+
+
 def _etablir(link_id):
-    """Orchestration effective (thread) : flowDef → target → target-info → initiator."""
+    """Orchestration effective (thread) : flowDef → target → target-info → initiator.
+    REJOUABLE : purge d'abord toute tentative précédente (auto-heal, changement de format)."""
     link = db_get_rdma_link(link_id)
     if not link:
         return
@@ -363,6 +418,22 @@ def _etablir(link_id):
         log.warning("RDMA #%s échec : %s", link_id, msg)
 
     try:
+        # 0) Idempotence : purge d'éventuels conteneurs d'une tentative précédente. `_etablir` est
+        # rejouable (auto-heal / changement de format) et les noms tgt/ini sont fixes par lien —
+        # sans ce nettoyage, `run_container` échouerait sur un conteneur homonyme resté en place.
+        node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+        node_driver.container_action(src_node, _ini_name(link_id), "destroy")
+
+        # 0bis) Source pas encore produite ? → état BÉNIN 'waiting' (pas 'error' : rien n'est cassé
+        # côté RDMA, le flux n'existe simplement pas encore). La réconciliation ré-établira dès qu'il
+        # apparaît. Évite de démarrer un initiator sur un UUID absent (qui sortirait aussitôt).
+        if not _source_flow_present(src_node, flow):
+            db_update_rdma_link(link_id, status="waiting",
+                                notes="en attente de la source (flux non encore produit)")
+            log.info("RDMA #%s en attente : source %s absente sur %s", link_id, flow,
+                     src_node.get("name") or src_node.get("host"))
+            return
+
         # 1) flowDef poussé sur le nœud destination (lu par le target). On lit le flowDef RÉEL du
         # flux source (source de vérité : dims/grain exacts) ; repli sur la reconstruction sinon.
         flow_json = _source_flow_def(src_node, flow) or _build_flow_json(flow, kind)
@@ -461,20 +532,86 @@ def liste_liens(with_status=False):
 
 
 def verifier_liens():
-    """Appelé par la boucle surveillance : marque 'error' + alerte les liens running dont un
-    conteneur n'est plus up (pas d'auto-restart : target-info couplé)."""
+    """Appelé par la boucle surveillance. Réconcilie chaque lien. États :
+      • 'waiting' = BÉNIN, la source n'est pas (encore) produite — PAS une erreur RDMA.
+      • 'error'   = vrai échec d'infra RDMA (pas de NIC, target-info non produit, conteneur KO…).
+      • 'pending' = établissement en cours.
+      • 'running' = actif.
+    Réconciliation :
+      • 'waiting'/'error' → ré-établit dès que le flux source est présent ; un 'error' dont la source
+                    s'avère juste absente est RECLASSÉ en 'waiting' (rien n'est cassé). Anti-thrash.
+      • 'pending' → relance un établissement ORPHELIN (aucun thread in-flight : redémarrage orchestrateur).
+      • 'running' → conteneur tombé : 'error' si la source est toujours là (vrai problème), sinon
+                    'waiting' (le producteur a disparu, on reprendra). Puis propagation de FORMAT."""
+    now = time.monotonic()
     for l in db_list_rdma_links():
-        if l.get("status") != "running":
+        lid, flow, status = l["id"], l["src_flow"], l.get("status")
+        src_node = db_get_node(l["src_node_id"])
+
+        if status in ("waiting", "error"):
+            backoff = _ERROR_RETRY_S if status == "error" else _RETRY_INTERVAL_S
+            if now - _reconcile_ts.get(lid, 0.0) < backoff:
+                continue
+            _reconcile_ts[lid] = now                       # throttle sonde ET tentative
+            if _source_flow_present(src_node, flow):
+                db_update_rdma_link(lid, status="pending", notes="source disponible : ré-établissement…")
+                db_add_alert(f"Lien RDMA #{lid} ({flow}) : source disponible, "
+                             f"ré-établissement automatique", "info", kind="net")
+                _launch_etablir(lid)
+            elif status == "error":                        # « erreur » qui n'était qu'une source absente
+                db_update_rdma_link(lid, status="waiting",
+                                    notes="en attente de la source (flux non encore produit)")
             continue
+
+        if status == "pending":
+            if lid not in _inflight and now - _reconcile_ts.get(lid, 0.0) >= _RETRY_INTERVAL_S:
+                _reconcile_ts[lid] = now                   # 'pending' orphelin → relance
+                _launch_etablir(lid)
+            continue
+
+        if status != "running":
+            continue
+
         try:
             st = statut_lien(l)
         except Exception:
             continue
         if not st["up"]:
-            db_update_rdma_link(l["id"], status="error",
-                                notes=f"conteneur HS (target={st['target']}, initiator={st['initiator']})")
-            db_add_alert(f"Lien RDMA #{l['id']} ({l['src_flow']}) rompu : "
-                         f"target={st['target']}, initiator={st['initiator']}", "error", kind="net")
+            if _source_flow_present(src_node, flow):       # source là mais conteneur KO → vrai échec
+                db_update_rdma_link(lid, status="error",
+                                    notes=f"conteneur HS (target={st['target']}, initiator={st['initiator']})")
+                db_add_alert(f"Lien RDMA #{lid} ({flow}) rompu : "
+                             f"target={st['target']}, initiator={st['initiator']}", "error", kind="net")
+            else:                                          # producteur disparu → attente bénigne
+                db_update_rdma_link(lid, status="waiting",
+                                    notes="source disparue (producteur arrêté/recréé), en attente de reprise")
+                db_add_alert(f"Lien RDMA #{lid} ({flow}) : source disparue, en attente de reprise",
+                             "info", kind="net")
+            continue
+
+        # (b) Propagation de format : le flowDef réel du flux source fait foi. Throttlé.
+        if now - _reconcile_ts.get(lid, 0.0) < _FMT_CHECK_INTERVAL_S:
+            continue
+        _reconcile_ts[lid] = now
+        cur = _source_available(src_node, flow) if src_node else None
+        if not cur:
+            continue
+        try:
+            cur_fmt = _fmt_from_flow_def(json.loads(cur))
+        except Exception:
+            cur_fmt = None
+        old_fmt = None
+        if l.get("flow_format"):
+            try:
+                old_fmt = json.loads(l["flow_format"])
+            except Exception:
+                old_fmt = None
+        if cur_fmt and old_fmt is not None and cur_fmt != old_fmt:
+            db_add_alert(f"Lien RDMA #{lid} ({flow}) : format source modifié "
+                         f"({_fmt_label(old_fmt)} → {_fmt_label(cur_fmt)}), ré-établissement",
+                         "warning", kind="net")
+            db_update_rdma_link(lid, status="pending", notes="changement de format : ré-établissement…")
+            _launch_etablir(lid)
 
 
 # ─── Sampler de santé RDMA par nœud (modèle app/gpu.py) ───────────────────────
@@ -831,5 +968,28 @@ def register_routes(bp):
     @bp.route("/api/rdma/links/<int:link_id>", methods=["DELETE"])
     @require_perm("containers.deploy")
     def rdma_links_delete(link_id):
+        link = db_get_rdma_link(link_id)
+        if not link:
+            return jsonify({"ok": False, "error": "lien introuvable"}), 404
+        # Un lien auto_cable est une DÉPENDANCE des câbles inter-nœud qui consomment le flux répliqué
+        # sur le nœud destination. Le supprimer seul les laisserait « marcher » à vide (flux répliqué
+        # sans producteur → aucune donnée), sans que rien ne le signale. Deux temps :
+        #   1er appel sans ?cascade : s'il reste des consommateurs, on répond 409 in_use (l'UI demande
+        #     confirmation) ; 2e appel avec ?cascade=1 : on DÉCÂBLE d'abord ces consommateurs puis on
+        #     supprime le lien. Un lien manuel ou sans consommateur se supprime directement.
+        cascade = (request.args.get("cascade") or "").lower() in ("1", "true", "yes")
+        if link.get("auto_cable"):
+            try:
+                from app.routes.cabling import _flow_consumers_on_node, decable_flow_on_node
+                users = _flow_consumers_on_node(link.get("src_flow"), link.get("dst_node_id"))
+            except Exception:
+                users, decable_flow_on_node = 0, None
+            if users > 0 and not cascade:
+                return jsonify({"ok": False, "in_use": True, "consumers": users,
+                                "error": f"Ce lien alimente {users} câble(s) inter-nœud vers le nœud "
+                                         f"{link.get('dst_node_id')}."}), 409
+            if users > 0 and cascade and decable_flow_on_node:
+                removed = decable_flow_on_node(link.get("src_flow"), link.get("dst_node_id"))
+                log.info("RDMA #%s : suppression en cascade, %d câble(s) décâblé(s)", link_id, removed)
         return (jsonify({"ok": True}) if arreter_replication(link_id)
                 else (jsonify({"ok": False, "error": "lien introuvable"}), 404))
