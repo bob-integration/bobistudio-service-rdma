@@ -192,6 +192,23 @@ def _source_flow_def(node, flow):
 _RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
+# Champs que la cible REPRODUIT réellement dans le flux de destination. `slice_height` en est
+# EXCLU à dessein : c'est une extension (patch mxl-planar-slices) que la cible ne recopie pas, si
+# bien qu'un flux source tranché donne toujours un réplica sans ce champ. Comparer la définition
+# entière rendait donc la divergence PERMANENTE et faisait supprimer le réplica à chaque passe de
+# réconciliation — réplication détruite en boucle. (Régression introduite puis corrigée le même
+# jour : le symptôme, un consommateur à 0 fps, est exactement celui qu'on cherchait à réparer.)
+_FLOW_DEF_STRUCT = ("media_type", "interlace_mode", "frame_width", "frame_height",
+                    "grain_rate", "components")
+
+
+def _flow_def_diverge(src, dst):
+    """Vrai si le réplica ne correspond plus à la source sur un champ STRUCTURANT."""
+    if not isinstance(src, dict) or not isinstance(dst, dict):
+        return False
+    return any(src.get(k) != dst.get(k) for k in _FLOW_DEF_STRUCT)
+
+
 def _replica_flow_def(node, uuid):
     """flowDef du flux RÉPLIQUÉ sur le nœud destination (dict), ou None s'il n'existe pas."""
     if not uuid:
@@ -478,9 +495,10 @@ def _etablir(link_id):
         # le supprime pour que le target le recrée juste.
         try:
             _uuid = flow if _RE_UUID.match(flow or "") else None
-            _dst_def = _replica_flow_def(dst_node, json.loads(flow_json).get("id") or _uuid)
-            if _dst_def is not None and _dst_def != json.loads(flow_json):
-                _drop_replica_flow(dst_node, json.loads(flow_json).get("id") or _uuid)
+            _src_def = json.loads(flow_json)
+            _dst_def = _replica_flow_def(dst_node, _src_def.get("id") or _uuid)
+            if _dst_def is not None and _flow_def_diverge(_src_def, _dst_def):
+                _drop_replica_flow(dst_node, _src_def.get("id") or _uuid)
                 log.info("RDMA #%s : réplica %s PÉRIMÉ sur %s (définition divergente) — supprimé "
                          "pour recréation", link_id, flow, dst_node.get("name") or dst_node.get("host"))
         except Exception as e:                 # jamais bloquant : au pire on retombe sur l'ancien
