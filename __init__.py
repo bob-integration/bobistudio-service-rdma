@@ -33,6 +33,7 @@ import base64
 import json
 import logging
 import os
+import re
 import shlex
 import sys
 import threading
@@ -186,6 +187,32 @@ def _source_flow_def(node, flow):
         node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null" % uuid, timeout=10)
     s = (out or "").strip()
     return s if s.startswith("{") else None
+
+
+_RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _replica_flow_def(node, uuid):
+    """flowDef du flux RÉPLIQUÉ sur le nœud destination (dict), ou None s'il n'existe pas."""
+    if not uuid:
+        return None
+    rc, out, _ = node_driver.host_exec(
+        node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null || true" % uuid, timeout=10)
+    txt = (out or "").strip()
+    if rc != 0 or not txt:
+        return None
+    try:
+        return json.loads(txt)
+    except Exception:
+        return None
+
+
+def _drop_replica_flow(node, uuid):
+    """Supprime le flux répliqué sur la destination. Ne vise QUE le dossier du flux concerné —
+    jamais un glob sur /dev/shm/mxl, qui emporterait les flux vivants du nœud."""
+    if not uuid:
+        return
+    node_driver.host_exec(node, "rm -rf /dev/shm/mxl/%s.mxl-flow" % shlex.quote(uuid), timeout=15)
 
 
 def _fmt_from_flow_def(d):
@@ -437,6 +464,28 @@ def _etablir(link_id):
         # 1) flowDef poussé sur le nœud destination (lu par le target). On lit le flowDef RÉEL du
         # flux source (source de vérité : dims/grain exacts) ; repli sur la reconstruction sinon.
         flow_json = _source_flow_def(src_node, flow) or _build_flow_json(flow, kind)
+
+        # ⚠ RÉPLICA PÉRIMÉ — à supprimer AVANT de démarrer le target. Le target ne crée le flux de
+        # destination que s'il n'existe pas : sinon il RÉATTACHE l'existant et IGNORE la définition
+        # qu'on vient de lui pousser (même piège que mxlCreateFlowWriter côté producteurs). Dès que
+        # la définition de la source change — apparition ou disparition de `slice_height` quand on
+        # bascule le mode tranche, changement de géométrie, de cadence — le réplica reste sur
+        # l'ancienne et la réplication ne délivre PLUS RIEN : lien « running », endpoints appairés,
+        # aucune erreur dans les journaux, et zéro trame chez les consommateurs. Diagnostiqué en
+        # production sur mixer_pgm, invisible pendant des heures.
+        # On aligne donc sur ce que fait déjà le Writer local (bobimxl : rmtree du dossier quand un
+        # champ structurant diffère) : si la définition du réplica diverge de celle de la source, on
+        # le supprime pour que le target le recrée juste.
+        try:
+            _uuid = flow if _RE_UUID.match(flow or "") else None
+            _dst_def = _replica_flow_def(dst_node, json.loads(flow_json).get("id") or _uuid)
+            if _dst_def is not None and _dst_def != json.loads(flow_json):
+                _drop_replica_flow(dst_node, json.loads(flow_json).get("id") or _uuid)
+                log.info("RDMA #%s : réplica %s PÉRIMÉ sur %s (définition divergente) — supprimé "
+                         "pour recréation", link_id, flow, dst_node.get("name") or dst_node.get("host"))
+        except Exception as e:                 # jamais bloquant : au pire on retombe sur l'ancien
+            log.warning("RDMA #%s : contrôle du réplica impossible (%s)", link_id, e)
+
         _host_write(dst_node, flow_file, flow_json)
         try:                                   # format du flux → exposé comme source de câblage (dst)
             flow_fmt = _fmt_from_flow_def(json.loads(flow_json))
