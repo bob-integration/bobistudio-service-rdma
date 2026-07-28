@@ -1,9 +1,7 @@
 {
   "id": "rdma",
   "label": "RDMA",
-  "nav_tab": "protocoles",
-  "tab_group": "protocoles",
-  "tab_order": 3,
+  "nav_tab": "rdma",
   "tab_template": "rdma/settings_tab.html",
   "settings_keys": {
     "rdma_enabled": {
@@ -54,7 +52,7 @@
       "help": "Nombre d'erreurs supplémentaires entre deux relevés au-delà duquel une alerte est levée."
     }
   },
-  "version": "0.11.1",
+  "version": "0.11.2",
   "order": 4,
   "description": "Réplication de flux MXL inter-nœuds via mxl-fabrics (béta MXL v1.1.0-beta-1, libfabric / RoCEv2). Un flux produit sur un nœud est répliqué dans le domaine MXL d'un autre nœud par RDMA, sans aller-retour ST 2110."
 }

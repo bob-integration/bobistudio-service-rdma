@@ -583,7 +583,7 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
     `auto=True` (câblage inter-nœud automatique) : bypass du gate rdma_enabled (action explicite de
     l'utilisateur) et marque le lien auto_cable=1 (auto-supprimé au décâblage)."""
     if not auto and not _enabled():
-        return (False, "service RDMA désactivé (Réglages → Protocoles → RDMA)")
+        return (False, "service RDMA désactivé (Réglages → Nœuds & Matériel → RDMA)")
     provider = provider or _default_provider()
     c = db_get_container(src_vmid)
     if not c:

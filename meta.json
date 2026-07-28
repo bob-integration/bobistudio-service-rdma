@@ -1,7 +1,11 @@
 {
-  "version": "0.11.1",
+  "version": "0.11.2",
   "published_at": "2026-07-28",
   "changes": {
+    "Onglet déplacé vers Nœuds & Matériel (0.11.2)": [
+      "Le RDMA règle du CÂBLAGE PHYSIQUE entre nœuds — interfaces, sous-réseaux, chemins, débits — et n'avait rien à faire entre NMOS, Ember+ et TSL, qui sont des protocoles de CONTRÔLE. L'onglet devient autonome (manifeste sans tab_group) et rejoint le groupe Nœuds & Matériel, à côté de Réseau.",
+      "Renvois mis à jour partout : message « service désactivé », article d'aide, catalogue i18n."
+    ],
     "Réglage rdma_default_flow_gbps rendu réel (0.11.1)": [
       "Le débit supposé d'un flux de format inconnu était lu par l'allocateur de chemins mais déclaré NULLE PART : ni défaut, ni champ. Il ne se réglait qu'en écrivant à la main dans la table des settings, et l'aide le présentait pourtant comme réglable. Désormais dans settings_keys (défaut 2,5 Gb/s) ET dans l'onglet, avec l'explication de ce qu'il pilote."
     ],
