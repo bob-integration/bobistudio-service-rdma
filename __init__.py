@@ -156,10 +156,30 @@ _FLOW_GBPS_DEFAULT = 2.5
 def _flow_bitrate_gbps(link):
     """Débit estimé d'un lien, en Gb/s, d'après son `flow_format` s'il est connu. Sert UNIQUEMENT à
     répartir les liens entre les chemins — aucune décision de format n'en dépend."""
-    if (link.get("kind") or "") == "audio":
-        return 0.01                       # 8ch L24@48k ≈ 9 Mb/s : négligeable, mais pas nul
     try:
         f = json.loads(link.get("flow_format") or "") or {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        f = {}
+    ess = _essence_de(link, f)
+    if ess == "audio":
+        # Depuis le flowDef quand il est là (channel_count × bit_depth × sample_rate), sinon le
+        # repli 8ch/32bits/48k. Quelques Mb/s : négligeable face à la vidéo, mais jamais nul —
+        # seize flux audio finissent par peser.
+        try:
+            ch = int(f.get("channel_count") or 8)
+            depth = int(f.get("bit_depth") or 32)
+            sr = f.get("sample_rate") or {}
+            hz = int(sr.get("numerator", 48000)) / max(1, int(sr.get("denominator", 1))) \
+                if isinstance(sr, dict) else int(sr or 48000)
+            return ch * depth * hz / 1e9
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 0.0123
+    if ess == "data":
+        # ANC : quelques centaines de kb/s en pratique. Le point qui compte est de NE PAS tomber
+        # dans le forfait vidéo — un lien ANC facturé 2,5 Gb/s, c'est six liens qui réservent
+        # 15 Gb/s fantômes et une répartition des chemins entièrement faussée.
+        return 0.005
+    try:
         w, h = int(f.get("width") or 0), int(f.get("height") or 0)
         fps, depth = float(f.get("fps") or 0), int(f.get("bit_depth") or 0)
         if not (w and h and fps and depth):
@@ -756,8 +776,45 @@ def _source_available(src_node, flow):
         return None
 
 
+def _essence_de(link, fmt):
+    """Essence d'un lien : le `format` NMOS du flowDef fait foi, `kind` sert de repli.
+
+    Les deux vocabulaires ne coïncident pas — le manifeste et la base parlent de `data` là où le
+    moteur dit `anc`, et un lien créé avant que son flowDef soit lu n'a que son `kind`. Centraliser
+    la traduction ici évite qu'un appelant retombe sur le traitement vidéo par défaut."""
+    nmos = str((fmt or {}).get("format") or "")
+    if nmos.endswith(":audio"):
+        return "audio"
+    if nmos.endswith(":data"):
+        return "data"
+    if nmos.endswith(":video"):
+        return "video"
+    k = (link or {}).get("kind") or "video"
+    return "data" if k in ("data", "anc") else ("audio" if k == "audio" else "video")
+
+
 def _fmt_label(f):
+    """Libellé de format lisible, PAR ESSENCE.
+
+    Un gabarit unique taillé pour la vidéo produisait « NonexNone@? Noneb » sur un flux audio ou
+    ANC, qui n'ont ni dimensions ni chroma. Personne ne l'avait vu parce qu'aucun lien audio n'a
+    encore existé — le libellé n'aurait menti qu'au moment précis où on en aurait eu besoin."""
     f = f or {}
+    ess = _essence_de(None, f)
+    if ess == "audio":
+        sr = f.get("sample_rate") or {}
+        hz = (int(sr.get("numerator", 0)) / max(1, int(sr.get("denominator", 1)))
+              if isinstance(sr, dict) else float(sr or 0))
+        bouts = [f"{f['channel_count']} ch"] if f.get("channel_count") else []
+        if hz:
+            bouts.append(f"{hz / 1000:g} kHz")
+        if f.get("bit_depth"):
+            bouts.append(f"{f['bit_depth']} bits")
+        return " · ".join(bouts) or "audio"
+    if ess == "data":
+        return str(f.get("bobi_anc_format") or "ANC")
+    if not (f.get("width") and f.get("height")):
+        return ""
     return (f"{f.get('width')}x{f.get('height')}{f.get('scan') or ''}@{f.get('fps') or '?'}"
             f" {f.get('bit_depth')}b {f.get('chroma') or ''}").strip()
 

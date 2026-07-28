@@ -1,7 +1,13 @@
 {
-  "version": "0.13.0",
+  "version": "0.13.1",
   "published_at": "2026-07-28",
   "changes": {
+    "Liens audio et ANC : format lisible et débit juste (0.13.1)": [
+      "Un lien ANC était facturé 2,5 Gb/s à l'allocateur de chemins — le forfait vidéo — parce que son `kind` valait 'data' et tombait dans la branche par défaut. Six liens ANC auraient réservé 15 Gb/s fantômes et faussé toute la répartition. L'ANC compte désormais 5 Mb/s, l'audio est calculé depuis le flowDef (channel_count × bit_depth × sample_rate) au lieu d'un forfait.",
+      "Le libellé de format affichait « NonexNone@? Noneb » sur un flux audio ou ANC : le gabarit était taillé pour la vidéo, qui seule a des dimensions et un chroma. Un libellé par essence — « 8 ch · 48 kHz · 32 bits », « RFC 8331 » — remplace le gabarit unique.",
+      "Nouveau `_essence_de()` : le `format` NMOS du flowDef fait foi, `kind` sert de repli. Les deux vocabulaires ne coïncidaient pas (le manifeste dit 'data' là où le moteur dit 'anc') et un lien créé avant lecture de son flowDef n'a que son `kind` — centraliser la traduction évite qu'un appelant retombe sur le traitement vidéo.",
+      "Aucun de ces défauts n'était visible : il n'existe encore aucun lien audio ni ANC sur le parc. Ils n'auraient menti qu'au moment précis où on en aurait eu besoin."
+    ],
     "Liens triables et filtrables (0.13.0)": [
       "Tri par colonne (clic, re-clic pour inverser) et champ de recherche sur la liste des liens. Neuf colonnes triables : id, flux, source→destination, chemin, format, débit, type, provider:port, statut.",
       "Le tri et le filtre partagent leurs ACCESSEURS : une colonne triable est donc toujours cherchable, et il n'y a pas de liste de champs de recherche à maintenir en parallèle des colonnes. Chercher « eno6np1 » ou « 192.168.2 » trouve les liens par leur chemin, y compris sur l'adresse qui n'est affichée qu'en second.",
