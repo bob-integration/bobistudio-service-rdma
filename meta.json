@@ -1,7 +1,14 @@
 {
-  "version": "0.12.1",
+  "version": "0.13.0",
   "published_at": "2026-07-28",
   "changes": {
+    "Liens triables et filtrables (0.13.0)": [
+      "Tri par colonne (clic, re-clic pour inverser) et champ de recherche sur la liste des liens. Neuf colonnes triables : id, flux, source→destination, chemin, format, débit, type, provider:port, statut.",
+      "Le tri et le filtre partagent leurs ACCESSEURS : une colonne triable est donc toujours cherchable, et il n'y a pas de liste de champs de recherche à maintenir en parallèle des colonnes. Chercher « eno6np1 » ou « 192.168.2 » trouve les liens par leur chemin, y compris sur l'adresse qui n'est affichée qu'en second.",
+      "Le débit se trie sur la valeur OBSERVÉE quand elle existe, sinon sur l'estimée : ordonner sur « — » regrouperait en tête tous les liens sans mesure, ce qui n'apprend rien.",
+      "« Aucun résultat » est distingué de « aucun lien » — le premier se corrige en vidant le filtre, les confondre ferait croire à une perte de données.",
+      "La primitive elle-même (window.MXLTable) vit dans layout.html, chargé partout : un tri par colonne existait déjà dans labels mais scopé à sa propre grille, et un filtre ad hoc dans les logs du monitoring. Plutôt qu'une troisième et une quatrième copie, une primitive partagée."
+    ],
     "Correction : les noms de nœuds restaient en « #34 → #35 » (0.12.1)": [
       "L'onglet lisait les corps de réponse dans un ordre où les liens étaient rendus AVANT que la table des noms de nœuds soit affectée : la traduction id → nom trouvait une table vide et retombait sur « #id ». L'onglet ne se redessinant qu'au changement d'onglet, le repli restait à l'écran indéfiniment.",
       "Corrigé deux fois plutôt qu'une : l'ordre de lecture est rétabli ET les liens sont redessinés quand les noms arrivent. Ne dépendre que de l'ordre aurait fait reposer la correction sur une ligne qu'un remaniement ultérieur déplacerait sans voir le lien de cause à effet."

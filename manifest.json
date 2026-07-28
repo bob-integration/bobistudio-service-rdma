@@ -52,7 +52,7 @@
       "help": "Nombre d'erreurs supplémentaires entre deux relevés au-delà duquel une alerte est levée."
     }
   },
-  "version": "0.12.1",
+  "version": "0.13.0",
   "order": 4,
   "description": "Réplication de flux MXL inter-nœuds via mxl-fabrics (béta MXL v1.1.0-beta-1, libfabric / RoCEv2). Un flux produit sur un nœud est répliqué dans le domaine MXL d'un autre nœud par RDMA, sans aller-retour ST 2110."
 }

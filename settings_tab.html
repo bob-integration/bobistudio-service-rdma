@@ -42,22 +42,17 @@
     </div>
 
     <!-- ─── Liens ─────────────────────────────────────────────────────────── -->
-    <h2>Liens actifs</h2>
+    <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap">
+        <h2 style="margin:0">Liens actifs</h2>
+        <input type="search" class="mxl-table-search" id="rdma_links_q"
+               placeholder="{{ _('js.table.filter_ph') }}"
+               oninput="MXLTable.filtrer('rdma-links-set', this.value)">
+        <span class="mxl-table-count" id="rdma_links_count"></span>
+    </div>
     <div class="form">
         <table style="width:100%;border-collapse:collapse;font-size:0.84em;margin-bottom:var(--space-3)">
             <thead>
-                <tr style="color:var(--text-muted);text-align:left;border-bottom:1px solid var(--border)">
-                    <th style="padding:var(--space-1) var(--space-2)">#</th>
-                    <th style="padding:var(--space-1) var(--space-2)">Flux</th>
-                    <th style="padding:var(--space-1) var(--space-2)">Source → Destination</th>
-                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.path') }}</th>
-                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.format') }}</th>
-                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.rate') }}</th>
-                    <th style="padding:var(--space-1) var(--space-2)">Type</th>
-                    <th style="padding:var(--space-1) var(--space-2)">Provider:Port</th>
-                    <th style="padding:var(--space-1) var(--space-2)">Statut</th>
-                    <th style="padding:var(--space-1) var(--space-2)"></th>
-                </tr>
+                <tr id="rdma_links_thead" style="color:var(--text-muted);text-align:left;border-bottom:1px solid var(--border)"></tr>
             </thead>
             <tbody id="rdma_links_tbody">
                 <tr><td colspan="7" class="meta" style="padding:var(--space-1) var(--space-2)">—</td></tr>
@@ -125,6 +120,11 @@ let _rdmaLinks = null;      // derniers liens rendus, pour redessin quand les no
 // Onglet de SERVICE inclus dans settings.html : le `T` local de settings.html n'est pas garanti
 // visible ici (ordre des blocs <script>). `window.t` vient de layout.html, toujours présent.
 const _rdmaT = (k) => (window.t ? window.t(k) : k);
+
+// Redessin sur tri/filtre, à partir des liens déjà en main (aucun appel réseau). Le champ de
+// recherche vit HORS du tableau et n'est pas réécrit ici : le focus et le curseur survivent donc
+// naturellement à la frappe, contrairement au panneau Monitoring qui remplace tout son contenu.
+MXLTable.init('rdma-links-set', () => { if (_rdmaLinks) _rdmaRenderLinks(_rdmaLinks); });
 
 async function rafraichirRdma() {
     try {
@@ -276,6 +276,23 @@ function _rdmaRateCell(l) {
          + `${est ? 'attendu ' + d.est_gbps.toFixed(2) : ''}</span>`;
 }
 
+// Accesseurs : la MÊME fonction ordonne et cherche — une colonne triable est donc toujours
+// cherchable, sans liste de champs de recherche à maintenir à côté des colonnes.
+const _RDMA_LINK_ACC = {
+    id:       l => l.id,
+    flow:     l => l.src_flow,
+    route:    l => _rdmaNodeName(l.src_node_id) + ' → ' + _rdmaNodeName(l.dst_node_id),
+    path:     l => { const p = (l.detail || {}).path;
+                     return p ? `${p.src_if || p.src_addr} ${p.dst_if || p.dst_addr} ${p.src_addr} ${p.dst_addr} ${p.subnet || ''}` : ''; },
+    format:   l => (l.detail || {}).format || '',
+    // Trier sur l'observé quand il existe, sinon sur l'estimé : ordonner sur « — » regrouperait
+    // en tête tous les liens sans mesure, ce qui n'apprend rien.
+    rate:     l => (l.detail || {}).obs_gbps ?? (l.detail || {}).est_gbps ?? -1,
+    kind:     l => l.kind || '',
+    endpoint: l => `${l.provider || ''}:${l.service_port || ''}`,
+    status:   l => l.status || '',
+};
+
 function _rdmaRenderLinks(links) {
     const tbody = document.getElementById('rdma_links_tbody');
     if (!tbody) return;
@@ -283,10 +300,30 @@ function _rdmaRenderLinks(links) {
     // lectures ci-dessus suffit aujourd'hui, mais s'y fier seul, c'est reposer la correction sur
     // une ligne qu'un futur remaniement déplacera sans voir le lien de cause à effet.
     _rdmaLinks = links;
-    if (!links.length) {
-        tbody.innerHTML = '<tr><td colspan="10" class="meta" style="padding:var(--space-1) var(--space-2)">Aucun lien.</td></tr>';
+
+    const P = 'padding:var(--space-1) var(--space-2)';
+    const thead = document.getElementById('rdma_links_thead');
+    if (thead) {
+        const th = (k, lbl) => MXLTable.th('rdma-links-set', k, escapeHtml(lbl), `style="${P}"`);
+        thead.innerHTML = th('id', '#') + th('flow', _rdmaT('settings.rdma.link.flow'))
+            + th('route', _rdmaT('settings.rdma.link.route')) + th('path', _rdmaT('settings.rdma.link.path'))
+            + th('format', _rdmaT('settings.rdma.link.format')) + th('rate', _rdmaT('settings.rdma.link.rate'))
+            + th('kind', _rdmaT('settings.rdma.link.type')) + th('endpoint', _rdmaT('settings.rdma.link.endpoint'))
+            + th('status', _rdmaT('settings.rdma.link.status')) + `<th style="${P}"></th>`;
+    }
+
+    const vus = MXLTable.appliquer('rdma-links-set', links, _RDMA_LINK_ACC);
+    const st = MXLTable.etat('rdma-links-set');
+    const cpt = document.getElementById('rdma_links_count');
+    if (cpt) cpt.textContent = vus.length === links.length ? (links.length || '') : `${vus.length} / ${links.length}`;
+    if (!vus.length) {
+        // « Aucun résultat » ≠ « aucun lien » : le premier se corrige en vidant le filtre, et les
+        // confondre ferait croire à une perte de données.
+        tbody.innerHTML = `<tr><td colspan="10" class="meta" style="${P}">`
+                        + (st.q ? _rdmaT('settings.rdma.link.no_match') : 'Aucun lien.') + '</td></tr>';
         return;
     }
+    links = vus;
     const COLOR = {running: 'var(--status-running-fg)', error: 'var(--status-error-fg)',
                    waiting: 'var(--status-warning-fg)', pending: 'var(--text-muted)'};
     const LABEL = {waiting: 'En attente de la source', error: 'Erreur', pending: 'Établissement…'};
