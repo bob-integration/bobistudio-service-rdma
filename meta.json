@@ -1,7 +1,15 @@
 {
-  "version": "0.14.0",
+  "version": "0.15.0",
   "published_at": "2026-07-28",
   "changes": {
+    "Bascule sur panne de chemin + surveillance de capacité (0.15.0)": [
+      "`basculer_chemins_morts()` : un port qui tombe voyait ses liens retenter indéfiniment sur un fil mort pendant que l'autre chemin avait de la place — deux ports agrégés donnaient de l'agrégat, jamais de la redondance. Les liens d'un chemin mort sont désormais déplacés sur le survivant le moins chargé.",
+      "Chemin mort = PREUVE POSITIVE (deux ports relevés, l'un non-ACTIVE). Un nœud sans relevé de santé n'est jamais lu comme « ports morts » : une sonde muette provoquerait sinon une vraie coupure de liens sains.",
+      "ASYMÉTRIE VOLONTAIRE : on bascule à la panne, on ne revient pas tout seul. Déplacer un lien déjà cassé ne peut que l'améliorer ; le ramener casserait un lien qui marche pour un gain d'équilibrage que personne n'a demandé. Au retour du port, une alerte informe et renvoie au rééquilibrage manuel, qui annonce sa coupure.",
+      "On ne refuse PAS la bascule sur dépassement de capacité : les liens d'un chemin mort ne transportent déjà rien, les y laisser par prudence comptable serait pire. Le contrôle de surcharge alerte si ça déborde.",
+      "`verifier_surcharge()` : le dépassement de capacité n'était vérifié qu'à la CRÉATION d'un lien. Or la charge bouge sans création — format qui grossit sous des liens déjà placés, bascule de chemin, réconciliation qui crée d'elle-même. Contrôle à chaque passe, alerte À LA TRANSITION (et une info au retour sous capacité), jamais à chaque tick.",
+      "Les deux tournent dans la passe de réconciliation, APRÈS ses créations et bascules — alerter avant reviendrait à commenter un état que la passe rend obsolète dans la seconde."
+    ],
     "Réconciliation des câbles inter-nœuds (0.14.0)": [
       "`reconcilier_cables()` crée le lien RDMA manquant de tout câble inter-nœud, en boucle de fond (30 s). Le provisionnement à la pose existait déjà dans `_apply_wire`, mais tous les câbles ne passent pas par lui — composeur multiview, restauration de snapshot, câblages antérieurs à la fonctionnalité. Constaté sur le parc : 10 liens manquants (4 audio, 4 ANC, 2 VIDÉO) dont le consommateur lisait un flux absent de son propre nœud, sans un message.",
       "Rattraper à la création ne suffisait pas : il faut converger vers l'intention exprimée par le câblage, sans dépendre d'avoir intercepté le bon événement. Même philosophie que `verifier_liens` pour l'état des liens.",

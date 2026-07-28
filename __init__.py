@@ -1740,6 +1740,124 @@ def _cablage_flotte():
     return prod, cons
 
 
+_surcharge_state = {}   # (src, dst, subnet) → était en dépassement au dernier passage
+_chemin_mort_state = {} # (src, dst, subnet) → était mort au dernier passage
+
+
+def _chemin_vivant(src_nid, dst_nid, path):
+    """Le chemin porte-t-il deux ports ACTIVE ? None quand on ne sait pas.
+
+    TRI-ÉTAT, et c'est vital ici : cette fonction déclenche le déplacement de liens en production.
+    Un nœud dont le relevé de santé manque (sampler pas encore passé, hôte injoignable) ne doit
+    JAMAIS être lu comme « ports morts » — on migrerait des liens parfaitement sains à cause d'une
+    sonde muette, ce qui transformerait un incident de supervision en coupure réelle."""
+    for nid, ifname in ((src_nid, path["src"]["ifname"]), (dst_nid, path["dst"]["ifname"])):
+        devs = (_stats.get(nid) or {}).get("devices")
+        if not devs:
+            return None                       # aucun relevé : on ne conclut pas
+        d = next((x for x in devs if x.get("net") == ifname), None)
+        if d is None:
+            return None                       # port inconnu du relevé : idem
+        if str(d.get("state") or "").upper() != "ACTIVE":
+            return False                      # preuve positive : le port est tombé
+    return True
+
+
+def basculer_chemins_morts():
+    """Déplace les liens d'un chemin MORT vers un chemin vivant. Retourne les liens déplacés.
+
+    Sans ça, deux ports agrégés donnent de l'agrégat mais AUCUNE redondance : l'adresse d'un lien
+    est figée à sa création, donc un port qui tombe emporte ses liens, qui retentent indéfiniment
+    sur un fil mort pendant que l'autre chemin a de la place.
+
+    ASYMÉTRIE VOLONTAIRE — on bascule à la panne, on ne revient PAS tout seul. Déplacer un lien
+    déjà cassé ne peut que l'améliorer ; le ramener sur son chemin d'origine casserait un lien qui
+    marche, pour un gain d'équilibrage que personne n'a demandé. Au retour du port, on alerte et on
+    laisse le rééquilibrage manuel — qui, lui, annonce sa coupure avant de l'infliger."""
+    deplaces = []
+    # Un chemin est PHYSIQUE : les deux sens le traversent. Sans cette déduplication, le retour d'un
+    # port produisait deux alertes identiques à l'énoncé près (l'ordre des interfaces), pour un seul
+    # événement — le genre de doublon qui apprend à survoler les alertes.
+    retours_annonces = set()
+    couples = {(l["src_node_id"], l["dst_node_id"]) for l in db_list_rdma_links()
+               if (l.get("provider") or "verbs") == "verbs" and (l.get("status") or "") != "stopped"}
+    for src_nid, dst_nid in couples:
+        paths = _paths_between(src_nid, dst_nid)
+        if len(paths) < 2:
+            continue                          # rien où basculer
+        etats = {p["subnet"]: _chemin_vivant(src_nid, dst_nid, p) for p in paths}
+        vivants = [p for p in paths if etats.get(p["subnet"]) is True]
+        morts = [p for p in paths if etats.get(p["subnet"]) is False]
+        for p in paths:                       # alerte de RETOUR, sans rien déplacer
+            cle = (src_nid, dst_nid, p["subnet"])
+            mort = etats.get(p["subnet"]) is False
+            if (_chemin_mort_state.get(cle) and not mort and etats.get(p["subnet"]) is True
+                    and p["subnet"] not in retours_annonces):
+                retours_annonces.add(p["subnet"])
+                db_add_alert(f"RDMA : chemin {p['subnet']} rétabli ({p['src']['ifname']} ↔ "
+                             f"{p['dst']['ifname']}). Les liens basculés restent sur leur chemin de "
+                             f"secours — lancer un rééquilibrage pour les répartir à nouveau.",
+                             "info", node_id=src_nid, kind="net")
+            _chemin_mort_state[cle] = mort
+        if not morts or not vivants:
+            continue                          # rien de mort, ou plus rien de vivant : on subit
+        # Compte PAR COUPLE : `deplaces` cumule tous les couples, s'en servir pour le message
+        # annonçait « 1 lien » puis « 8 liens » pour un seul et même incident.
+        ici, depuis, vers = [], None, None
+        for l in db_list_rdma_links():
+            if (l["src_node_id"], l["dst_node_id"]) != (src_nid, dst_nid):
+                continue
+            if (l.get("status") or "") == "stopped":
+                continue
+            ini, tgt = _addrs_for_link(l)
+            mp = next((p for p in morts if (p["src"]["addr"], p["dst"]["addr"]) == (ini, tgt)), None)
+            if mp is None:
+                continue
+            # Moins chargé parmi les vivants. On NE refuse PAS sur dépassement de capacité : les
+            # liens d'un chemin mort ne transportent déjà rien, les laisser là par prudence
+            # comptable serait pire. Le contrôle de surcharge alertera si ça déborde.
+            cible = min(vivants, key=lambda p: p["load_gbps"])
+            db_update_rdma_link(l["id"], src_addr=cible["src"]["addr"], dst_addr=cible["dst"]["addr"])
+            _launch_etablir(l["id"])
+            ici.append(l["id"])
+            depuis, vers = mp["subnet"], cible["subnet"]
+            log.warning("RDMA #%s : chemin %s mort → bascule sur %s", l["id"], mp["subnet"], cible["subnet"])
+        if ici:
+            deplaces.extend(ici)
+            db_add_alert(f"RDMA : chemin {depuis} hors service — {len(ici)} lien(s) basculé(s) sur "
+                         f"{vers} (brève coupure de leur réplication)",
+                         "warning", node_id=src_nid, kind="net")
+    return deplaces
+
+
+def verifier_surcharge():
+    """Alerte quand un chemin dépasse sa capacité. Par TRANSITION, jamais à chaque passage.
+
+    Le contrôle existait déjà, mais uniquement à la création d'un lien : rien ne regardait ensuite.
+    Or la charge bouge sans qu'aucun lien soit créé — un format qui grossit sous des liens déjà
+    placés, une bascule de chemin, ou la réconciliation qui crée des liens toute seule. Un chemin
+    pouvait donc se remplir puis déborder sans que rien ne le dise."""
+    couples = {(l["src_node_id"], l["dst_node_id"]) for l in db_list_rdma_links()
+               if (l.get("status") or "") != "stopped"}
+    for src_nid, dst_nid in couples:
+        for p in _paths_between(src_nid, dst_nid):
+            if not p["capacity_gbps"]:
+                continue
+            cle = (src_nid, dst_nid, p["subnet"])
+            trop = p["load_gbps"] > p["capacity_gbps"]
+            if trop and not _surcharge_state.get(cle):
+                db_add_alert(
+                    f"RDMA : chemin {p['subnet']} sur-souscrit — {p['load_gbps']:.1f} Gb/s engagés "
+                    f"pour {p['capacity_gbps']:.0f} Gb/s ({p['src']['ifname']} ↔ {p['dst']['ifname']}, "
+                    f"{p['links']} lien(s)). Des pertes sont probables ; un rééquilibrage peut aider "
+                    f"si l'autre chemin a de la place.", "warning", node_id=src_nid, kind="net")
+            elif _surcharge_state.get(cle) and not trop:
+                db_add_alert(f"RDMA : chemin {p['subnet']} repassé sous sa capacité "
+                             f"({p['load_gbps']:.1f}/{p['capacity_gbps']:.0f} Gb/s)",
+                             "info", node_id=src_nid, kind="net")
+            _surcharge_state[cle] = trop
+
+
 def reconcilier_cables(force=False):
     """Crée le lien RDMA MANQUANT de tout câble inter-nœud. Retourne la liste des flux traités.
 
@@ -1795,6 +1913,18 @@ def reconcilier_cables(force=False):
                         shm, dst_nid, r)
         if len(faits) >= _RECONCILE_MAX_PAR_PASSE:
             break
+
+    # Même passe, même cadence : un chemin mort se traite dans la minute, et la charge est
+    # recalculée APRÈS les créations et les bascules ci-dessus — sinon on alerterait sur un état
+    # que la passe vient elle-même de rendre obsolète.
+    try:
+        basculer_chemins_morts()
+    except Exception as e:
+        log.warning("RDMA : bascule de chemin impossible (%s)", e)
+    try:
+        verifier_surcharge()
+    except Exception as e:
+        log.warning("RDMA : contrôle de surcharge impossible (%s)", e)
     return faits
 
 
