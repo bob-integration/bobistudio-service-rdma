@@ -1,7 +1,10 @@
 {
-  "version": "0.11.0",
+  "version": "0.11.1",
   "published_at": "2026-07-28",
   "changes": {
+    "Réglage rdma_default_flow_gbps rendu réel (0.11.1)": [
+      "Le débit supposé d'un flux de format inconnu était lu par l'allocateur de chemins mais déclaré NULLE PART : ni défaut, ni champ. Il ne se réglait qu'en écrivant à la main dans la table des settings, et l'aide le présentait pourtant comme réglable. Désormais dans settings_keys (défaut 2,5 Gb/s) ET dans l'onglet, avec l'explication de ce qu'il pilote."
+    ],
     "Agrégation multi-ports : répartir les liens, pas agréger les ports (0.11.0)": [
       "Un nœud peut porter PLUSIEURS interfaces de rôle 'rdma'. Chaque lien reçoit à sa création un CHEMIN — une paire de ports partageant un sous-réseau — choisi comme le moins chargé (colonnes rdma_links.src_addr/dst_addr ; NULL = repli historique, les liens existants tournent sans resave).",
       "LACP ne pouvait pas répondre au besoin : en RoCE une QP reste sur un seul port (un bond n'accélère aucune réplication donnée), et le RoCE-over-LAG est une fonction mlx5 absente du mlx4. L'agrégat s'obtient en distribuant les LIENS.",

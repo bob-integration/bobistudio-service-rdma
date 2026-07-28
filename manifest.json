@@ -29,6 +29,12 @@
       "label": "Provider libfabric par défaut",
       "help": "verbs = RoCEv2/InfiniBand (matériel RDMA), tcp = repli logiciel, efa = AWS."
     },
+    "rdma_default_flow_gbps": {
+      "type": "float",
+      "default": 2.5,
+      "label": "Débit supposé d'un flux de format inconnu (Gb/s)",
+      "help": "Sert UNIQUEMENT à répartir les liens entre les chemins quand un nœud porte plusieurs interfaces RDMA. Un lien est créé AVANT que le format de sa source soit lu : l'allocateur travaille alors à l'aveugle et retient cette valeur, puis se recale au ré-établissement suivant. Mieux vaut surestimer (on étale) que sous-estimer (on entasse). Repère : un 1080p50 4:2:2 pèse ~1,7 Gb/s en 8 bits, ~2,1 Gb/s en 10 bits."
+    },
     "rdma_stats_interval_s": {
       "type": "int",
       "default": 10,
@@ -48,7 +54,7 @@
       "help": "Nombre d'erreurs supplémentaires entre deux relevés au-delà duquel une alerte est levée."
     }
   },
-  "version": "0.11.0",
+  "version": "0.11.1",
   "order": 4,
   "description": "Réplication de flux MXL inter-nœuds via mxl-fabrics (béta MXL v1.1.0-beta-1, libfabric / RoCEv2). Un flux produit sur un nœud est répliqué dans le domaine MXL d'un autre nœud par RDMA, sans aller-retour ST 2110."
 }
