@@ -50,6 +50,9 @@
                     <th style="padding:var(--space-1) var(--space-2)">#</th>
                     <th style="padding:var(--space-1) var(--space-2)">Flux</th>
                     <th style="padding:var(--space-1) var(--space-2)">Source → Destination</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.path') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.format') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.link.rate') }}</th>
                     <th style="padding:var(--space-1) var(--space-2)">Type</th>
                     <th style="padding:var(--space-1) var(--space-2)">Provider:Port</th>
                     <th style="padding:var(--space-1) var(--space-2)">Statut</th>
@@ -236,11 +239,41 @@ async function rdmaSaveSetting(key, val) {
     } catch (e) { console.warn('RDMA save setting:', e); }
 }
 
+// Chemin emprunté par un lien : les noms d'interface parlent à l'exploitant, les adresses non.
+// Repli sur les adresses quand l'interface n'est plus déclarée (lien d'avant un recâblage).
+function _rdmaPathCell(l) {
+    const p = (l.detail || {}).path;
+    if (!p) return '<span class="meta">—</span>';
+    const a = p.src_if || p.src_addr, b = p.dst_if || p.dst_addr;
+    return `<code>${escapeHtml(a)}</code> → <code>${escapeHtml(b)}</code>`
+         + `<br><span class="meta">${escapeHtml(p.src_addr)} → ${escapeHtml(p.dst_addr)}</span>`;
+}
+
+// Deux grandeurs à ne PAS confondre, d'où deux lignes explicitement distinctes :
+//   • observé  = cadence réelle de la source × taille de grain — bouge si le producteur sous-cadence
+//   • estimé   = déduit du format seul — c'est ce que l'allocateur utilise pour répartir
+// Aucun des deux n'est un débit « sur le fil » : le seul mesuré aux compteurs est celui du
+// Monitoring, par interface. Écrire « débit » tout court ici ferait croire à une mesure de transport.
+function _rdmaRateCell(l) {
+    const d = l.detail || {};
+    const est = d.est_gbps != null
+        ? `<span class="meta" title="${_rdmaT('settings.rdma.link.rate_est_tip')}">≈ ${d.est_gbps.toFixed(2)} Gb/s</span>` : '';
+    if (d.obs_gbps == null) return est || '<span class="meta">—</span>';
+    // Écart marqué entre observé et estimé = le producteur ne tient pas sa cadence. C'est une
+    // information de production, pas un défaut du RDMA : on la montre sans la qualifier d'erreur.
+    const derive = d.est_gbps ? Math.abs(d.obs_gbps - d.est_gbps) / d.est_gbps : 0;
+    const col = derive > 0.15 ? 'color:var(--status-warning-fg)' : '';
+    return `<span style="${col}" title="${_rdmaT('settings.rdma.link.rate_obs_tip')}">`
+         + `${d.obs_gbps.toFixed(2)} Gb/s</span>`
+         + `<br><span class="meta">${d.obs_grains_s != null ? d.obs_grains_s.toFixed(1) + '/s · ' : ''}`
+         + `${est ? 'attendu ' + d.est_gbps.toFixed(2) : ''}</span>`;
+}
+
 function _rdmaRenderLinks(links) {
     const tbody = document.getElementById('rdma_links_tbody');
     if (!tbody) return;
     if (!links.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="meta" style="padding:var(--space-1) var(--space-2)">Aucun lien.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="10" class="meta" style="padding:var(--space-1) var(--space-2)">Aucun lien.</td></tr>';
         return;
     }
     const COLOR = {running: 'var(--status-running-fg)', error: 'var(--status-error-fg)',
@@ -254,7 +287,10 @@ function _rdmaRenderLinks(links) {
         return `<tr style="border-bottom:1px solid var(--border)">
             <td style="padding:var(--space-1) var(--space-2)">${l.id}</td>
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.src_flow)}</td>
-            <td style="padding:var(--space-1) var(--space-2)">${l.src_node_id} → ${l.dst_node_id}</td>
+            <td style="padding:var(--space-1) var(--space-2)">${_rdmaNodeName(l.src_node_id)} → ${_rdmaNodeName(l.dst_node_id)}</td>
+            <td style="padding:var(--space-1) var(--space-2)">${_rdmaPathCell(l)}</td>
+            <td style="padding:var(--space-1) var(--space-2)" class="meta">${escapeHtml((l.detail || {}).format || '—')}</td>
+            <td style="padding:var(--space-1) var(--space-2);white-space:nowrap">${_rdmaRateCell(l)}</td>
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.kind || '')}</td>
             <td style="padding:var(--space-1) var(--space-2)">${escapeHtml(l.provider || '')}:${l.service_port || ''}</td>
             <td style="padding:var(--space-1) var(--space-2)"><span style="color:${COLOR[l.status]||'var(--text-muted)'}">${escapeHtml(stTxt)}</span></td>

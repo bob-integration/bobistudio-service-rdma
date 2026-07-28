@@ -1,7 +1,15 @@
 {
-  "version": "0.11.2",
+  "version": "0.12.0",
   "published_at": "2026-07-28",
   "changes": {
+    "Liens détaillés : chemin, format, débit (0.12.0)": [
+      "Chaque lien affiche désormais le CHEMIN qu'il emprunte (noms d'interface d'abord — c'est ce qu'on débranche — adresses en second), le FORMAT du flux répliqué, et son débit. Les identifiants numériques de nœuds sont remplacés par leurs noms.",
+      "Deux grandeurs de débit, séparées et jamais fusionnées : OBSERVÉ (cadence réelle de la source × taille de grain, donc sensible à un producteur qui sous-cadence) et ATTENDU (déduit du format seul, c'est ce que l'allocateur utilise pour répartir, disponible même à vide). Un écart > 15 % passe en orange : information de production, pas défaut du RDMA.",
+      "Le débit observé ne coûte AUCUNE sonde nouvelle : le garde-fou de santé lit déjà les index de tête source et réplica toutes les 20 s pour détecter une réplication à l'arrêt — on soustrait deux nombres déjà en main. Dénominateur = écart monotone RÉEL entre relevés, jamais la période nominale du tick (un tick qui glisse fabriquerait une fausse sous-cadence).",
+      "Piste écartée : dériver le débit de la progression du RÉPLICA. La cible RDMA remplit la grille TAI, donc son index avance au nominal même quand la source est en déficit — on aurait affiché un débit rassurant sur un lien qui décroche. Seule la progression de la SOURCE est honnête.",
+      "Aucune de ces deux valeurs n'est un débit « sur le fil » : mxl-fabrics n'expose pas de métrique par-lien et les compteurs matériels sont par port. Le débit mesuré reste celui du Monitoring, par interface — les infobulles le disent explicitement.",
+      "Table adresse → interface construite UNE fois par rafraîchissement et non par lien. Coût mesuré de l'enrichissement complet : 2 ms pour 7 liens."
+    ],
     "Onglet déplacé vers Nœuds & Matériel (0.11.2)": [
       "Le RDMA règle du CÂBLAGE PHYSIQUE entre nœuds — interfaces, sous-réseaux, chemins, débits — et n'avait rien à faire entre NMOS, Ember+ et TSL, qui sont des protocoles de CONTRÔLE. L'onglet devient autonome (manifeste sans tab_group) et rejoint le groupe Nœuds & Matériel, à côté de Réseau.",
       "Renvois mis à jour partout : message « service désactivé », article d'aide, catalogue i18n."

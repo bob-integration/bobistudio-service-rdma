@@ -714,6 +714,7 @@ _FMT_CHECK_INTERVAL_S = 15  # cadence max de la sonde de format d'un lien 'runni
 
 # Sonde de PROGRESSION du réplica (cf. le contrôle (a ter) dans verifier_liens).
 _progres = {}               # link_id -> (monotone, headIndex source, headIndex réplica) du dernier relevé
+_cadence = {}               # link_id -> (grains/s observés sur la SOURCE, monotone du calcul)
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
 _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
@@ -921,9 +922,80 @@ def statut_lien(link):
     return {"target": t, "initiator": i, "up": up}
 
 
+# Au-delà, la cadence relevée n'est plus représentative (lien supprimé, boucle de réconciliation
+# interrompue, orchestrateur redémarré) : mieux vaut ne rien afficher qu'un chiffre périmé.
+_CADENCE_FRAICHEUR_S = 30
+
+
+def _grain_bits(fmt):
+    """Taille d'un grain vidéo en bits d'après son format, ou None si le format ne suffit pas."""
+    try:
+        w, h = int(fmt.get("width") or 0), int(fmt.get("height") or 0)
+        depth = int(fmt.get("bit_depth") or 0)
+        if not (w and h and depth):
+            return None
+        chroma = str(fmt.get("chroma") or "422")
+        samples = 1.5 if "420" in chroma else (3.0 if "444" in chroma else 2.0)
+        return w * h * samples * depth
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def detail_lien(link, noms=None):
+    """Informations d'affichage d'un lien : chemin emprunté, format, et débit.
+
+    Le débit se décline en DEUX grandeurs qu'il ne faut surtout pas confondre :
+      • `est_gbps`    — déduit du FORMAT. C'est ce que l'allocateur utilise pour répartir, disponible
+                        même quand rien ne circule. Une intention, pas une observation.
+      • `obs_gbps`    — déduit de la CADENCE RÉELLE de la source (grains/s × taille de grain), donc
+                        sensible à un producteur qui sous-cadence. Absent tant que la réconciliation
+                        n'a pas deux relevés.
+
+    Ni l'un ni l'autre n'est un débit « sur le fil » : ils ignorent l'overhead protocolaire et les
+    retransmissions. Le débit réellement mesuré aux compteurs des ports est celui du Monitoring, par
+    interface — il ne se décompose pas par lien, mxl-fabrics n'exposant aucune métrique par-lien."""
+    d = {"path": None, "format": None, "est_gbps": round(_flow_bitrate_gbps(link), 3),
+         "obs_gbps": None, "obs_grains_s": None}
+    ini, tgt = _addrs_for_link(link)
+    if ini and tgt:
+        if noms is None:                 # appel isolé : construire la table pour ce lien seul
+            noms = {}
+            for nid in (link["src_node_id"], link["dst_node_id"]):
+                for i in _rdma_ifaces(nid):
+                    noms[i["addr"]] = i["ifname"]
+        d["path"] = {"src_addr": ini, "dst_addr": tgt,
+                     "src_if": noms.get(ini), "dst_if": noms.get(tgt),
+                     "subnet": _subnet_key("%s/24" % ini) if ini else None}
+    try:
+        fmt = json.loads(link.get("flow_format") or "") or {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        fmt = {}
+    if fmt:
+        d["format"] = _fmt_label(fmt)
+    c = _cadence.get(link["id"])
+    if c and (time.monotonic() - c[1]) <= _CADENCE_FRAICHEUR_S:
+        d["obs_grains_s"] = round(c[0], 2)
+        gb = _grain_bits(fmt)
+        if gb:
+            d["obs_gbps"] = round(c[0] * gb / 1e9, 3)
+    return d
+
+
 def liste_liens(with_status=False):
-    """Liens RDMA (DB) + liveness optionnelle (interroge les agents)."""
+    """Liens RDMA (DB) + chemin/format/débits, et liveness optionnelle (interroge les agents)."""
     links = db_list_rdma_links()
+    # Table adresse → nom d'interface construite UNE FOIS pour tous les liens : la relire par lien
+    # ferait 2 requêtes × N liens à chaque rafraîchissement, pour une information qui ne change
+    # qu'au recâblage.
+    noms = {}
+    for nid in {l["src_node_id"] for l in links} | {l["dst_node_id"] for l in links}:
+        for i in _rdma_ifaces(nid):
+            noms[i["addr"]] = i["ifname"]
+    for l in links:
+        try:
+            l["detail"] = detail_lien(l, noms)
+        except Exception:
+            l["detail"] = None
     if with_status:
         for l in links:
             try:
@@ -1092,6 +1164,13 @@ def verifier_liens():
                 # (l'établissement vient peut-être de se terminer) et on repart d'un relevé neuf.
                 _progres.pop(lid, None)
             else:
+                # Cadence OBSERVÉE de la source, tant qu'on tient les deux relevés et leur écart
+                # RÉEL. Le dénominateur est le delta monotone mesuré, jamais la période nominale du
+                # tick : un tick qui glisse produirait sinon une fausse sous-cadence.
+                if _vu is not None and _src_head >= _vu[1]:
+                    _dt = now - _vu[0]
+                    if _dt > 0:
+                        _cadence[lid] = ((_src_head - _vu[1]) / _dt, now)
                 _progres[lid] = (now, _src_head, _dst_head)
                 if (_vu is not None and _src_head == _vu[1]
                         and not _source_vivante(src_node, flow, l.get("kind"))):
