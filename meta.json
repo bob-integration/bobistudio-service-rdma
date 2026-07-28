@@ -1,7 +1,13 @@
 {
-  "version": "0.13.1",
+  "version": "0.14.0",
   "published_at": "2026-07-28",
   "changes": {
+    "Réconciliation des câbles inter-nœuds (0.14.0)": [
+      "`reconcilier_cables()` crée le lien RDMA manquant de tout câble inter-nœud, en boucle de fond (30 s). Le provisionnement à la pose existait déjà dans `_apply_wire`, mais tous les câbles ne passent pas par lui — composeur multiview, restauration de snapshot, câblages antérieurs à la fonctionnalité. Constaté sur le parc : 10 liens manquants (4 audio, 4 ANC, 2 VIDÉO) dont le consommateur lisait un flux absent de son propre nœud, sans un message.",
+      "Rattraper à la création ne suffisait pas : il faut converger vers l'intention exprimée par le câblage, sans dépendre d'avoir intercepté le bon événement. Même philosophie que `verifier_liens` pour l'état des liens.",
+      "Lecture DB SEULE : les `topology_ports` des plugins résolvent le câblage depuis les params persistés — aucun aller-retour vers les conteneurs, ce qui rend la passe assez peu coûteuse pour tourner en fond.",
+      "Garde-fous : gate `rdma_enabled` (une passe de fond ne contourne pas l'interrupteur) ; un lien existant compte quel que soit son statut (la santé est le travail de verifier_liens, recréer par-dessus un lien en erreur ferait un doublon par tick) ; plafond de 4 créations par passe (10 liens = 20 conteneurs sur deux nœuds, on étale) ; flux sans producteur connu ignoré (câbler vers un flux que personne ne produit est un problème de câblage, l'inventer le masquerait)."
+    ],
     "Liens audio et ANC : format lisible et débit juste (0.13.1)": [
       "Un lien ANC était facturé 2,5 Gb/s à l'allocateur de chemins — le forfait vidéo — parce que son `kind` valait 'data' et tombait dans la branche par défaut. Six liens ANC auraient réservé 15 Gb/s fantômes et faussé toute la répartition. L'ANC compte désormais 5 Mb/s, l'audio est calculé depuis le flowDef (channel_count × bit_depth × sample_rate) au lieu d'un forfait.",
       "Le libellé de format affichait « NonexNone@? Noneb » sur un flux audio ou ANC : le gabarit était taillé pour la vidéo, qui seule a des dimensions et un chroma. Un libellé par essence — « 8 ch · 48 kHz · 32 bits », « RFC 8331 » — remplace le gabarit unique.",

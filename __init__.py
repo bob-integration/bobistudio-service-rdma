@@ -1691,6 +1691,113 @@ def rdma_topology():
     return {"nics": nics_by_node, "edges": edges, "lldp_seen": lldp_seen}
 
 
+_RECONCILE_INTERVAL_S = 30    # une passe suffit : le câblage ne change pas toutes les secondes
+_RECONCILE_MAX_PAR_PASSE = 4  # plafond anti-rafale, cf. plus bas
+_reconcile_m = 0.0
+
+
+def _cablage_flotte():
+    """(producteurs, consommateurs) de toute la flotte, DEPUIS LA BASE SEULE.
+
+    Aucun appel réseau : les `topology_ports` des plugins résolvent le câblage depuis les params
+    persistés. C'est ce qui rend cette passe assez peu coûteuse pour tourner en boucle de fond —
+    interroger chaque conteneur y aurait mis un aller-retour par nœud toutes les 30 s.
+    Retourne ({shm: (vmid, node_id)}, [(shm, kind, node_id)])."""
+    from app.database import db_get_containers
+    from app import plugins as _plugins
+    import json as _json
+    prod, cons = {}, []
+    for c in db_get_containers():
+        try:
+            dc = _json.loads(c.get("deploy_config") or "{}")
+        except (TypeError, ValueError):
+            continue
+        t, p = dc.get("type"), (dc.get("params") or {})
+        nid = c.get("node_id")
+        if not t or not nid:
+            continue
+        hn = p.get("hostname") or c.get("hostname") or ""
+        try:
+            hook = _plugins.get_hook(t, "topology_ports")
+            if hook:
+                ports = hook(hn, p, {})
+            elif _plugins.is_plugin(t):
+                w = _plugins.derive_wiring(t, hn, p)
+                ports = {"produces": [{"shm": x.get("shm"), "kind": x.get("essence") or "video"}
+                                      for x in w["produces"]],
+                         "consumes": [{"shm": x.get("shm"), "kind": x.get("essence") or "video"}
+                                      for x in w["consumes"]]}
+            else:
+                continue
+        except Exception:
+            continue                       # un plugin qui échoue ne doit pas geler la passe
+        for x in (ports.get("produces") or []):
+            if x.get("shm"):
+                prod.setdefault(x["shm"], (c["vmid"], nid))
+        for x in (ports.get("consumes") or []):
+            if x.get("shm"):
+                cons.append((x["shm"], x.get("kind") or "video", nid))
+    return prod, cons
+
+
+def reconcilier_cables(force=False):
+    """Crée le lien RDMA MANQUANT de tout câble inter-nœud. Retourne la liste des flux traités.
+
+    POURQUOI CETTE PASSE EXISTE. Le provisionnement automatique vit dans `_apply_wire` : un câble
+    posé par la page Câbles crée son lien. Mais tous les câbles ne passent pas par là — composeur
+    multiview, restauration de snapshot, câblages antérieurs à la fonctionnalité — et ceux-là
+    n'obtenaient rien. Constaté sur le parc : 29 câbles audio/ANC et DEUX câbles vidéo dont le
+    consommateur lisait un flux absent de son propre nœud, sans un message. Le câble existait,
+    l'interface affichait « RDMA », et rien ne transportait.
+
+    Rattraper à la création ne suffisait donc pas : il faut une réconciliation, comme pour l'état
+    des liens (`verifier_liens`). Même philosophie — on converge vers l'intention exprimée par le
+    câblage, on ne dépend pas d'avoir intercepté le bon événement.
+
+    Garde-fous :
+      • gate `rdma_enabled` — une réconciliation de fond ne doit pas contourner l'interrupteur ;
+      • un lien existant COMPTE, quel que soit son statut : la santé est le travail de
+        `verifier_liens`, recréer par-dessus un lien en erreur ferait un doublon à chaque tick ;
+      • plafond par passe : 29 conteneurs de réplication démarrés d'un coup, ce sont 58 conteneurs
+        sur deux nœuds en quelques secondes. On étale, la passe suivante prend la suite ;
+      • flux sans producteur connu : ignoré. Câbler vers un flux que personne ne produit est un
+        problème de câblage, pas de transport — inventer un lien le masquerait."""
+    global _reconcile_m
+    if not _enabled():
+        return []
+    now = time.monotonic()
+    if not force and (now - _reconcile_m) < _RECONCILE_INTERVAL_S:
+        return []
+    _reconcile_m = now
+
+    prod, cons = _cablage_flotte()
+    deja = {(l.get("src_flow"), int(l.get("dst_node_id") or 0)) for l in db_list_rdma_links()}
+    faits = []
+    for shm, kind, dst_nid in cons:
+        if (shm, int(dst_nid)) in deja:
+            continue
+        src = prod.get(shm)
+        if not src:
+            continue                       # personne ne produit ce flux : pas notre sujet
+        src_vmid, src_nid = src
+        if int(src_nid) == int(dst_nid):
+            continue                       # même nœud : le bus MXL local suffit
+        ok, r = ensure_cable_link(src_nid, src_vmid, shm, dst_nid, kind=kind)
+        deja.add((shm, int(dst_nid)))      # ne pas retenter dans la même passe
+        if ok:
+            faits.append(shm)
+            db_add_alert(f"Câble inter-nœud « {shm} » sans réplication RDMA : lien créé "
+                         f"automatiquement (le flux n'arrivait pas sur le nœud destination)",
+                         "warning", node_id=dst_nid, kind="net")
+            log.warning("RDMA : câble inter-nœud %s → nœud %s sans lien — créé (#%s)", shm, dst_nid, r)
+        else:
+            log.warning("RDMA : câble inter-nœud %s → nœud %s sans lien, création impossible : %s",
+                        shm, dst_nid, r)
+        if len(faits) >= _RECONCILE_MAX_PAR_PASSE:
+            break
+    return faits
+
+
 def repartir_liens(apply=False):
     """Rééquilibre les liens EXISTANTS entre les chemins disponibles.
 
