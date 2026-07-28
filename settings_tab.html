@@ -120,6 +120,7 @@
 // ─── Service RDMA (réplication mxl-fabrics) ─────────────────────────────────
 let _rdmaContainers = [];
 let _rdmaNodes = [];
+let _rdmaLinks = null;      // derniers liens rendus, pour redessin quand les noms de nœuds arrivent
 
 // Onglet de SERVICE inclus dans settings.html : le `T` local de settings.html n'est pas garanti
 // visible ici (ordre des blocs <script>). `window.t` vient de layout.html, toujours présent.
@@ -145,11 +146,17 @@ async function rafraichirRdma() {
             const fg = document.getElementById('rdma_default_flow_gbps');
             if (fg) fg.value = s.rdma_default_flow_gbps ?? 2.5;
         }
-        if (rl.ok) { const d = await rl.json(); _rdmaRenderLinks((d && d.links) || []); }
+        // ⚠ ORDRE SIGNIFIANT : `_rdmaNodes` alimente la traduction id → nom de nœud, utilisée par le
+        // rendu des liens ET des chemins. Le peupler APRÈS eux laissait la table vide au moment où
+        // ils la consultaient : tous les nœuds s'affichaient « #34 → #35 », et comme l'onglet ne se
+        // rend qu'au changement d'onglet, le repli restait à l'écran indéfiniment. Les requêtes
+        // partent toutes ensemble (Promise.all) : réordonner la lecture des corps ne coûte rien.
+        //
         // /api/containers renvoie un TABLEAU brut ; /api/nodes renvoie {nodes:[...]}. Lire le body
         // une seule fois (le re-lire lève une exception → tout le rafraîchissement s'interrompait).
-        if (rc.ok) { const d = await rc.json(); _rdmaContainers = Array.isArray(d) ? d : (d.containers || []); _rdmaFillContainers(); }
         if (rn.ok) { const d = await rn.json(); _rdmaNodes = Array.isArray(d) ? d : (d.nodes || []); _rdmaFillNodes(_rdmaNodes); }
+        if (rl.ok) { const d = await rl.json(); _rdmaRenderLinks((d && d.links) || []); }
+        if (rc.ok) { const d = await rc.json(); _rdmaContainers = Array.isArray(d) ? d : (d.containers || []); _rdmaFillContainers(); }
         if (rm.ok) { const d = await rm.json(); _rdmaRenderPaths((d && d.paths) || [], (d && d.nodes) || []); }
     } catch (e) { console.warn('RDMA rafraichir:', e); }
 }
@@ -272,6 +279,10 @@ function _rdmaRateCell(l) {
 function _rdmaRenderLinks(links) {
     const tbody = document.getElementById('rdma_links_tbody');
     if (!tbody) return;
+    // Mémorisés pour pouvoir redessiner si la table des noms de nœuds arrive après : l'ordre des
+    // lectures ci-dessus suffit aujourd'hui, mais s'y fier seul, c'est reposer la correction sur
+    // une ligne qu'un futur remaniement déplacera sans voir le lien de cause à effet.
+    _rdmaLinks = links;
     if (!links.length) {
         tbody.innerHTML = '<tr><td colspan="10" class="meta" style="padding:var(--space-1) var(--space-2)">Aucun lien.</td></tr>';
         return;
@@ -313,6 +324,10 @@ function _rdmaFillContainers() {
 }
 
 function _rdmaFillNodes(nodes) {
+    // Les noms de nœuds viennent d'arriver : si les liens ont déjà été dessinés sans eux, ils
+    // portent des « #34 → #35 ». Les redessiner tout de suite — sinon le repli reste à l'écran
+    // jusqu'au prochain changement d'onglet, ce qui se lit comme « les noms ne marchent pas ».
+    if (_rdmaLinks) _rdmaRenderLinks(_rdmaLinks);
     const sel = document.getElementById('rdma_new_dst');
     if (!sel) return;
     const cur = sel.value;

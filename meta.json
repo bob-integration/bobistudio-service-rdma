@@ -1,7 +1,11 @@
 {
-  "version": "0.12.0",
+  "version": "0.12.1",
   "published_at": "2026-07-28",
   "changes": {
+    "Correction : les noms de nœuds restaient en « #34 → #35 » (0.12.1)": [
+      "L'onglet lisait les corps de réponse dans un ordre où les liens étaient rendus AVANT que la table des noms de nœuds soit affectée : la traduction id → nom trouvait une table vide et retombait sur « #id ». L'onglet ne se redessinant qu'au changement d'onglet, le repli restait à l'écran indéfiniment.",
+      "Corrigé deux fois plutôt qu'une : l'ordre de lecture est rétabli ET les liens sont redessinés quand les noms arrivent. Ne dépendre que de l'ordre aurait fait reposer la correction sur une ligne qu'un remaniement ultérieur déplacerait sans voir le lien de cause à effet."
+    ],
     "Liens détaillés : chemin, format, débit (0.12.0)": [
       "Chaque lien affiche désormais le CHEMIN qu'il emprunte (noms d'interface d'abord — c'est ce qu'on débranche — adresses en second), le FORMAT du flux répliqué, et son débit. Les identifiants numériques de nœuds sont remplacés par leurs noms.",
       "Deux grandeurs de débit, séparées et jamais fusionnées : OBSERVÉ (cadence réelle de la source × taille de grain, donc sensible à un producteur qui sous-cadence) et ATTENDU (déduit du format seul, c'est ce que l'allocateur utilise pour répartir, disponible même à vide). Un écart > 15 % passe en orange : information de production, pas défaut du RDMA.",
