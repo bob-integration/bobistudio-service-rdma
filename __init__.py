@@ -94,12 +94,141 @@ def _bobimxl():
 
 
 # ─── Helpers nœud / interface ─────────────────────────────────────────────────
-def _rdma_addr_for_node(node_id):
-    """Adresse de l'endpoint fabric d'un nœud = IP (sans /CIDR) de sa 1ʳᵉ interface rôle 'rdma'."""
+def _rdma_ifaces(node_id):
+    """Interfaces de rôle 'rdma' d'un nœud portant une IP : [{ifname, addr, subnet, speed_mbps}].
+    `subnet` = clé de réseau (adresse réseau + préfixe) : c'est ELLE qui apparie les deux bouts d'un
+    chemin. Deux ports d'un même nœud DOIVENT être sur des sous-réseaux distincts — sur un sous-réseau
+    partagé, le modèle « weak host » de Linux fait répondre l'ARP par n'importe quel port et tout le
+    trafic ressort par le premier (mur à 10G silencieux, cf. le gel RX Horace)."""
+    out = []
     for itf in db_get_node_interfaces(node_id):
-        if (itf.get("role") or "") == "rdma" and (itf.get("ip_cidr") or "").strip():
-            return itf["ip_cidr"].split("/")[0].strip()
-    return None
+        if (itf.get("role") or "") != "rdma":
+            continue
+        cidr = (itf.get("ip_cidr") or "").strip()
+        if not cidr:
+            continue
+        out.append({"ifname": (itf.get("ifname") or "").strip(),
+                    "addr": cidr.split("/")[0].strip(),
+                    "subnet": _subnet_key(cidr),
+                    "speed_mbps": itf.get("speed_mbps") or 0})
+    return out
+
+
+def _subnet_key(ip_cidr):
+    """Clé de sous-réseau d'un a.b.c.d/len, ou None si non parsable. Sert UNIQUEMENT à apparier les
+    deux bouts d'un chemin — jamais à router."""
+    try:
+        ip, _, plen = (ip_cidr or "").strip().partition("/")
+        bits = int(plen) if plen else 24
+        octets = [int(x) for x in ip.split(".")]
+        if len(octets) != 4 or not 0 <= bits <= 32:
+            return None
+        v = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+        mask = ((1 << bits) - 1) << (32 - bits) & 0xFFFFFFFF
+        return "%d.%d.%d.%d/%d" % ((v & mask) >> 24, ((v & mask) >> 16) & 255,
+                                   ((v & mask) >> 8) & 255, (v & mask) & 255, bits)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _rdma_addr_for_node(node_id):
+    """Adresse de l'endpoint fabric d'un nœud = IP de sa 1ʳᵉ interface rôle 'rdma'. Conservé pour la
+    readiness et comme REPLI des liens créés avant l'allocation par chemin (src_addr/dst_addr NULL)."""
+    ifs = _rdma_ifaces(node_id)
+    return ifs[0]["addr"] if ifs else None
+
+
+def _addrs_for_link(link):
+    """(ini_addr, tgt_addr) d'un lien : les adresses figées à la création si elles sont là, sinon
+    repli sur la première interface de chaque nœud (liens d'avant la migration)."""
+    ini = (link.get("src_addr") or "").strip() or _rdma_addr_for_node(link["src_node_id"]) or ""
+    tgt = (link.get("dst_addr") or "").strip() or _rdma_addr_for_node(link["dst_node_id"]) or ""
+    return (ini, tgt)
+
+
+# ─── Allocation de chemin (agrégation multi-ports) ────────────────────────────
+# Débit supposé d'un flux dont le format n'est pas (encore) connu. Un lien est créé AVANT que le
+# flowDef source soit lu, donc l'allocateur travaille souvent à l'aveugle sur le premier lien d'un
+# flux : mieux vaut surestimer (on étale) que sous-estimer (on entasse). Réglable.
+_FLOW_GBPS_DEFAULT = 2.5
+
+
+def _flow_bitrate_gbps(link):
+    """Débit estimé d'un lien, en Gb/s, d'après son `flow_format` s'il est connu. Sert UNIQUEMENT à
+    répartir les liens entre les chemins — aucune décision de format n'en dépend."""
+    if (link.get("kind") or "") == "audio":
+        return 0.01                       # 8ch L24@48k ≈ 9 Mb/s : négligeable, mais pas nul
+    try:
+        f = json.loads(link.get("flow_format") or "") or {}
+        w, h = int(f.get("width") or 0), int(f.get("height") or 0)
+        fps, depth = float(f.get("fps") or 0), int(f.get("bit_depth") or 0)
+        if not (w and h and fps and depth):
+            raise ValueError
+        chroma = str(f.get("chroma") or "422")
+        samples = 1.5 if "420" in chroma else (3.0 if "444" in chroma else 2.0)
+        return w * h * samples * depth * fps / 1e9
+    except (TypeError, ValueError, json.JSONDecodeError):
+        try:
+            return float(_settings.get("rdma_default_flow_gbps") or _FLOW_GBPS_DEFAULT)
+        except (TypeError, ValueError):
+            return _FLOW_GBPS_DEFAULT
+
+
+def _paths_between(src_node_id, dst_node_id):
+    """Chemins RDMA possibles entre deux nœuds = paires d'interfaces partageant un sous-réseau.
+    [{subnet, src, dst, capacity_gbps, load_gbps, links}], du moins chargé au plus chargé.
+    `capacity_gbps` = min des deux débits de port (25G face à 10G plafonne à 10).
+
+    ORIENTÉ : la charge ne compte que les liens allant de src_node vers dst_node. L'Ethernet est
+    full-duplex, donc les 10 Gb/s descendants et les 10 Gb/s montants d'un même port sont deux
+    budgets INDÉPENDANTS. Les confondre reviendrait à refuser un flux de retour au prétexte que le
+    sens aller est plein."""
+    src_ifs, dst_ifs = _rdma_ifaces(src_node_id), _rdma_ifaces(dst_node_id)
+    by_subnet = {}
+    for a in src_ifs:
+        for b in dst_ifs:
+            if a["subnet"] and a["subnet"] == b["subnet"] and a["addr"] != b["addr"]:
+                by_subnet.setdefault(a["subnet"], (a, b))
+    # Charge déjà engagée par chemin, DANS CE SENS : un lien compte s'il part de l'adresse source du
+    # chemin vers son adresse destination.
+    load = {k: 0.0 for k in by_subnet}
+    count = {k: 0 for k in by_subnet}
+    for l in db_list_rdma_links():
+        if (l.get("status") or "") in ("stopped",):
+            continue
+        if (int(l["src_node_id"]), int(l["dst_node_id"])) != (int(src_node_id), int(dst_node_id)):
+            continue
+        ini, tgt = _addrs_for_link(l)
+        for k, (a, b) in by_subnet.items():
+            if ini == a["addr"] and tgt == b["addr"]:
+                load[k] += _flow_bitrate_gbps(l)
+                count[k] += 1
+    out = []
+    for k, (a, b) in by_subnet.items():
+        cap = min([s for s in (a["speed_mbps"], b["speed_mbps"]) if s] or [0]) / 1000.0
+        out.append({"subnet": k, "src": a, "dst": b, "capacity_gbps": cap,
+                    "load_gbps": round(load[k], 3), "links": count[k]})
+    # Moins chargé d'abord ; à charge égale, le sous-réseau le plus bas pour rester déterministe.
+    out.sort(key=lambda p: (round(p["load_gbps"], 3), p["subnet"]))
+    return out
+
+
+def _alloc_path(src_node_id, dst_node_id, want_gbps):
+    """Choisit le chemin le moins chargé entre deux nœuds. Retourne (src_addr, dst_addr, path) ou
+    (None, None, None) si aucun sous-réseau commun. Alerte — sans refuser — quand le chemin retenu
+    passe au-dessus de sa capacité : à ce stade tous les chemins sont pleins, refuser le lien
+    n'arrangerait rien, mais l'exploitant DOIT le savoir avant de constater des pertes."""
+    paths = _paths_between(src_node_id, dst_node_id)
+    if not paths:
+        return (None, None, None)
+    p = paths[0]
+    if p["capacity_gbps"] and p["load_gbps"] + want_gbps > p["capacity_gbps"]:
+        db_add_alert(
+            f"RDMA : chemin {p['subnet']} sur-souscrit — {p['load_gbps'] + want_gbps:.1f} Gb/s "
+            f"demandés pour {p['capacity_gbps']:.0f} Gb/s de capacité "
+            f"({p['src']['ifname']} ↔ {p['dst']['ifname']}). Des pertes sont probables.",
+            "warning", node_id=src_node_id, kind="net")
+    return (p["src"]["addr"], p["dst"]["addr"], p)
 
 
 def _image_for_node(node):
@@ -401,7 +530,18 @@ def _ib_device_files(node):
     # C'est `rdma_ucm` (et non rdma_cm seul) qui crée le nœud /dev/infiniband/rdma_cm ; sa création
     # par udev est ASYNCHRONE → on charge le module PUIS on attend l'apparition du nœud avant d'énumérer
     # (sinon l'énumération rate rdma_cm → conteneur sans rdma_cm → rdma_create_id ENOMEM).
-    cmd = ("modprobe rdma_ucm 2>/dev/null || modprobe rdma_cm 2>/dev/null || true; "
+    # Durcissement ARP, posé ici parce que c'est le seul point OBLIGATOIRE du chemin RDMA et qu'il est
+    # rejoué à chaque établissement (donc auto-réparé après un ré-enrôlement, qui efface la config
+    # d'interface). Sur un nœud à PLUSIEURS ports RDMA, le défaut Linux (arp_ignore=0) fait répondre
+    # l'ARP pour une adresse locale depuis N'IMPORTE quel port : le pair apprend alors la MAC du
+    # premier port pour l'adresse du second, et tout le trafic ressort par un seul fil. Deux ports
+    # ACTIVE, aucune erreur remontée, et la moitié de la bande passante perdue en silence.
+    # Inoffensif sur un nœud mono-port, donc appliqué inconditionnellement.
+    arp = ("printf 'net.ipv4.conf.all.arp_ignore = 1\\nnet.ipv4.conf.all.arp_announce = 2\\n' "
+           "> /etc/sysctl.d/10-bobi-rdma-arp.conf; "
+           "sysctl -qw net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.all.arp_announce=2 2>/dev/null || true; ")
+    cmd = (arp +
+           "modprobe rdma_ucm 2>/dev/null || modprobe rdma_cm 2>/dev/null || true; "
            "for i in 1 2 3 4 5 6 7 8; do [ -e /dev/infiniband/rdma_cm ] && break; sleep 0.3; done; "
            "grep -qs '^rdma_ucm$' /etc/modules-load.d/bobi-rdma.conf || printf 'rdma_ucm\\nrdma_cm\\n' > /etc/modules-load.d/bobi-rdma.conf; "
            "ls -1 /dev/infiniband/ 2>/dev/null")
@@ -460,11 +600,27 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
         return (False, "RDMA requiert l'agent-nœud sur la source ET la destination")
     if not (_image_for_node(src_node) and _image_for_node(dst_node)):
         return (False, "image runtime (mxl-fabrics-demo) absente sur un des nœuds")
-    if provider == "verbs" and not (_rdma_addr_for_node(src_node_id) and _rdma_addr_for_node(dst_node_id)):
-        return (False, "interface de rôle 'rdma' manquante (source/destination) pour le provider verbs")
     kind = kind or _infer_kind(src_flow)
+    src_addr = dst_addr = None
+    if provider == "verbs":
+        # Un lien = UN chemin, figé maintenant : l'allocateur répartit les liens entre les paires de
+        # ports quand un nœud en porte plusieurs. Sur un nœud mono-port (le cas courant) il n'y a
+        # qu'un candidat et le résultat est celui d'avant.
+        src_addr, dst_addr, path = _alloc_path(src_node_id, dst_node_id, _flow_bitrate_gbps(
+            {"kind": kind, "flow_format": None}))
+        if not src_addr:
+            if not (_rdma_ifaces(src_node_id) and _rdma_ifaces(dst_node_id)):
+                return (False, "interface de rôle 'rdma' manquante (source/destination) pour le provider verbs")
+            # Les deux nœuds ONT une interface rdma mais aucune paire ne partage de sous-réseau : le
+            # dire, plutôt que de laisser l'établissement échouer plus loin sur un timeout opaque.
+            return (False, "aucun sous-réseau RDMA commun entre les deux nœuds "
+                           "(vérifier les IP des interfaces de rôle 'rdma')")
+        log.info("RDMA : %s → nœud %s via %s (%s ↔ %s, %.1f/%.0f Gb/s engagés)", src_flow, dst_node_id,
+                 path["subnet"], path["src"]["ifname"], path["dst"]["ifname"],
+                 path["load_gbps"], path["capacity_gbps"])
     link_id = db_add_rdma_link(src_node_id, src_flow, dst_node_id, src_vmid=src_vmid,
                                kind=kind, provider=provider, service_port=_alloc_port(),
+                               src_addr=src_addr, dst_addr=dst_addr,
                                status="pending", auto_cable=(1 if auto else 0))
     _launch_etablir(link_id)
     return (True, link_id)
@@ -614,8 +770,7 @@ def _etablir(link_id):
     src_node = db_get_node(link["src_node_id"])
     dst_node = db_get_node(link["dst_node_id"])
     flow, kind, port, prov = link["src_flow"], link["kind"], link["service_port"], link["provider"]
-    tgt_addr = _rdma_addr_for_node(link["dst_node_id"]) or ""
-    ini_addr = _rdma_addr_for_node(link["src_node_id"]) or ""
+    ini_addr, tgt_addr = _addrs_for_link(link)
     flow_file, tinfo_file = f"rdma-{link_id}.flow.json", f"rdma-{link_id}.tinfo"
 
     def _fail(msg):
@@ -1008,10 +1163,18 @@ def verifier_liens():
 _IB_PROBE = (
     "cd /sys/class/infiniband 2>/dev/null || exit 0; "
     "for dev in *; do [ -d \"$dev\" ] || continue; "
-    "nd=$(ls \"$dev\"/device/net/ 2>/dev/null | head -1); "
     "for p in \"$dev\"/ports/*; do [ -d \"$p\" ] || continue; c=\"$p/counters\"; "
+    # Netdev résolu PAR PORT, pas par device. Les deux familles ne se présentent pas pareil : mlx5
+    # (ConnectX-4+) expose un device verbs PAR port (mlx5_0, mlx5_1), mais mlx4 (ConnectX-3) expose UN
+    # device à deux ports — un `ls device/net | head -1` y renvoie donc le même netdev pour les deux,
+    # et le second port d'une CX-3 bi-port devient invisible (filtré comme doublon) alors qu'il
+    # transporte. `gid_attrs/ndevs/0` donne le netdev du port ; repli sur la nième entrée de
+    # device/net, puis sur la première, pour les noyaux qui n'exposent pas gid_attrs.
+    "pn=$(basename \"$p\"); nd=$(cat \"$p\"/gid_attrs/ndevs/0 2>/dev/null); "
+    "[ -n \"$nd\" ] || nd=$(ls \"$dev\"/device/net/ 2>/dev/null | sed -n \"${pn}p\"); "
+    "[ -n \"$nd\" ] || nd=$(ls \"$dev\"/device/net/ 2>/dev/null | head -1); "
     "printf 'DEV|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' "
-    "\"$dev\" \"$(basename \"$p\")\" "
+    "\"$dev\" \"$pn\" "
     "\"$(cat \"$p/state\" 2>/dev/null)\" \"$(cat \"$p/rate\" 2>/dev/null)\" "
     "\"$(cat \"$c/port_rcv_data\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_data\" 2>/dev/null)\" "
     "\"$(cat \"$c/port_rcv_packets\" 2>/dev/null)\" \"$(cat \"$c/port_xmit_packets\" 2>/dev/null)\" "
@@ -1032,7 +1195,12 @@ _LLDP_PROBE = (
     "cn=$(printf '%s\\n' \"$kv\" | grep -iE 'chassis.*\\.name=' | head -1 | sed 's/.*=//'); "
     "pm=$(printf '%s\\n' \"$kv\" | grep -iE 'port.*\\.mac=' | head -1 | sed 's/.*=//'); "
     "pd=$(printf '%s\\n' \"$kv\" | grep -iE 'port.*\\.(descr|ifname)=' | head -1 | sed 's/.*=//'); "
-    "printf 'IF|%s|%s|%s|%s|%s|%s\\n' \"$IF\" \"$mac\" \"$cm\" \"$cn\" \"$pm\" \"$pd\"; "
+    # TOUTES les adresses portées par l'interface, pas seulement celle déclarée en base. Une adresse
+    # secondaire au préfixe trop large (un /16 à côté d'un /24) englobe le sous-réseau de l'AUTRE port
+    # et lui vole son trafic : le noyau croit la destination joignable par les deux, la répartition
+    # tombe, et rien ne le signale — l'orchestrateur ne voit que le /24 de sa propre base.
+    "ips=$(ip -o -4 addr show dev \"$IF\" 2>/dev/null | awk '{printf \"%s,\", $4}'); "
+    "printf 'IF|%s|%s|%s|%s|%s|%s|%s\\n' \"$IF\" \"$mac\" \"$cm\" \"$cn\" \"$pm\" \"$pd\" \"$ips\"; "
     "done"
 )
 
@@ -1132,6 +1300,7 @@ def _mesure_noeud(node):
             "mac": (g[2].strip() or None),
             "neighbor": {"chassis_mac": (g[3].strip() or None), "name": (g[4].strip() or None),
                          "port_mac": (g[5].strip() or None), "port": (g[6].strip() or None)},
+            "addrs": [a for a in (g[7].strip().split(",") if len(g) > 7 else []) if a],
         }
     now = time.time()
     prev = _prev.get(nid) or {}
@@ -1165,6 +1334,7 @@ def _mesure_noeud(node):
                         "rate_gbps": _parse_rate(f[4]),
                         "rx_gbps": round(rx_gbps, 3), "tx_gbps": round(tx_gbps, 3),
                         "mac": nbi.get("mac"), "neighbor": nbi.get("neighbor"),
+                        "addrs": nbi.get("addrs") or [],
                         "errors": {"rcv_errors": rerr, "xmit_discards": xdisc, "buffer_overrun": bovr}})
     if not devices:
         return None
@@ -1216,18 +1386,61 @@ def stats_for_node(node_id):
 
 def readiness_for_node(node_id):
     """« Ce nœud est-il prêt pour le RDMA ? » : interface de rôle 'rdma' avec IP + au moins un
-    device IB à l'état ACTIVE. Marche sans lien actif. Retourne {ready, reasons, addr, devices}."""
-    reasons = []
-    addr = _rdma_addr_for_node(node_id)
+    device IB à l'état ACTIVE. Marche sans lien actif.
+    Retourne {ready, reasons, warnings, addr, addrs, devices}. `reasons` = ce qui EMPÊCHE le RDMA ;
+    `warnings` = ce qui fonctionne mais pas comme prévu (multi-port mal adressé)."""
+    reasons, warnings = [], []
+    ifs = _rdma_ifaces(node_id)
+    addr = ifs[0]["addr"] if ifs else None
     if not addr:
         reasons.append("aucune interface de rôle 'rdma' avec IP")
+    # Piège du multi-port : deux interfaces sur le MÊME sous-réseau. Tout a l'air sain (deux ports
+    # ACTIVE, deux IP) mais l'ARP répond par n'importe lequel et le second port ne transporte rien.
+    # Le signaler ICI, où l'exploitant regarde, plutôt que de le laisser se manifester en mur de débit.
+    vus = {}
+    for i in ifs:
+        if i["subnet"]:
+            vus.setdefault(i["subnet"], []).append(i["ifname"] or i["addr"])
+    for sub, noms in vus.items():
+        if len(noms) > 1:
+            warnings.append(f"{' et '.join(noms)} partagent le sous-réseau {sub} : "
+                            f"un seul port transportera (donner un sous-réseau distinct à chacun)")
     devs = (_stats.get(node_id) or {}).get("devices") or []
+    # Recouvrement de préfixe entre ports : une adresse RÉELLEMENT portée par un port (pas seulement
+    # celle déclarée en base) capte le sous-réseau d'un AUTRE port. Invisible depuis la base — seule
+    # l'observation de l'hôte le montre.
+    #
+    # ⚠ Le simple recouvrement ne suffit PAS à conclure. Le noyau route au PRÉFIXE LE PLUS LONG : un
+    # /16 traînant à côté d'un /24 englobe bien le sous-réseau voisin, mais perd contre lui à chaque
+    # lookup et ne détourne rien (vérifié : `ip route get` désigne le porteur du /24). Ne signaler que
+    # le cas où l'adresse intruse est AUSSI spécifique ou PLUS que celle du port légitime — là seule-
+    # ment elle gagne ou fait égalité, et le départage devient l'ordre des interfaces.
+    if len(ifs) > 1:
+        pour_if = {d.get("net"): (d.get("addrs") or []) for d in devs if d.get("net")}
+        for i in ifs:
+            for cidr in pour_if.get(i["ifname"], []):
+                k = _subnet_key(cidr)
+                if not k:
+                    continue
+                plen = int(k.split("/")[1])
+                for autre in ifs:
+                    if autre["ifname"] == i["ifname"] or not autre["subnet"]:
+                        continue
+                    if plen < int(autre["subnet"].split("/")[1]):
+                        continue                  # moins spécifique : perd le lookup, inoffensif
+                    if _subnet_key("%s/%d" % (autre["addr"], plen)) == k:
+                        warnings.append(
+                            f"{i['ifname']} porte {cidr}, aussi spécifique que le sous-réseau "
+                            f"{autre['subnet']} de {autre['ifname']} et le recouvrant : le trafic "
+                            f"destiné à {autre['ifname']} peut sortir par {i['ifname']} "
+                            f"(retirer cette adresse)")
     active = [d for d in devs if str(d.get("state", "")).upper() == "ACTIVE"]
     if not devs:
         reasons.append("aucun device RDMA détecté")
     elif not active:
         reasons.append("device RDMA présent mais lien non ACTIVE")
-    return {"ready": bool(addr and active), "reasons": reasons, "addr": addr, "devices": devs}
+    return {"ready": bool(addr and active), "reasons": reasons, "warnings": warnings,
+            "addr": addr, "addrs": ifs, "devices": devs}
 
 
 def monitoring_overview():
@@ -1241,14 +1454,35 @@ def monitoring_overview():
             agg_tx += d.get("tx_gbps") or 0.0
         rx_now = round(sum(d.get("rx_gbps") or 0.0 for d in r["devices"]), 3)
         tx_now = round(sum(d.get("tx_gbps") or 0.0 for d in r["devices"]), 3)
-        rate = max([d.get("rate_gbps") or 0.0 for d in r["devices"]], default=0.0)
+        # SOMME et non max : avec deux ports agrégés, la capacité RDMA du nœud est leur total. Un max
+        # afficherait 10 Gb/s pour un nœud qui en porte 20 et ferait passer une saturation pour une
+        # surcharge inexpliquée.
+        rate = round(sum(d.get("rate_gbps") or 0.0 for d in r["devices"]), 3)
         nodes_out.append({"node_id": n["id"], "name": n.get("name") or n.get("host"),
                           "ready": r["ready"], "reasons": r["reasons"],
-                          "addr": r["addr"], "devices": r["devices"],
+                          "warnings": r.get("warnings") or [],
+                          "addr": r["addr"], "addrs": r.get("addrs") or [],
+                          "devices": r["devices"],
                           "rate_gbps": rate, "rx_gbps": rx_now, "tx_gbps": tx_now,
                           "history": list(_stats_hist.get(n["id"]) or [])})
+    # Chemins (paires de ports partageant un sous-réseau) entre chaque couple de nœuds effectivement
+    # relié par au moins un lien : c'est ce qui rend la RÉPARTITION visible. Sans ça, un allocateur qui
+    # entasserait tout sur un seul port serait indiscernable d'un fonctionnement normal.
+    paths_out, vus = [], set()
+    for l in links:
+        couple = (l["src_node_id"], l["dst_node_id"])
+        if couple in vus:
+            continue
+        vus.add(couple)
+        for p in _paths_between(*couple):
+            paths_out.append({"src_node_id": couple[0], "dst_node_id": couple[1],
+                              "subnet": p["subnet"],
+                              "src_if": p["src"]["ifname"], "dst_if": p["dst"]["ifname"],
+                              "src_addr": p["src"]["addr"], "dst_addr": p["dst"]["addr"],
+                              "capacity_gbps": p["capacity_gbps"],
+                              "load_gbps": p["load_gbps"], "links": p["links"]})
     running = sum(1 for l in links if l.get("status") == "running")
-    return {"enabled": _enabled(), "links": links, "nodes": nodes_out,
+    return {"enabled": _enabled(), "links": links, "nodes": nodes_out, "paths": paths_out,
             "totals": {"links_running": running, "links_total": len(links),
                        "throughput_gbps": round(agg_tx, 2)}}
 
@@ -1307,8 +1541,11 @@ def rdma_topology():
                         edges.append({"type": "direct", "a": key[0], "b": key[1]})
                 else:
                     sw = nb.get("name") or nb_macs[0]
-                    link = {"type": "switch", "peer_node_id": None, "label": sw}
-                    edges.append({"type": "switch", "node_id": nid, "switch": sw, "port": nb.get("port")})
+                    # `port` PAR NIC : une arête ne porte que node_id, donc deux NIC du même nœud
+                    # sur le même switch y sont indiscernables — le port doit vivre sur le lien.
+                    link = {"type": "switch", "peer_node_id": None, "label": sw, "port": nb.get("port")}
+                    edges.append({"type": "switch", "node_id": nid, "switch": sw,
+                                  "ifname": d.get("net"), "port": nb.get("port")})
             lst.append({"ifname": d.get("net"), "ip": ipmap.get(d.get("net")),
                         "state": d.get("state"), "rate_gbps": d.get("rate_gbps"),
                         "rx_gbps": d.get("rx_gbps"), "tx_gbps": d.get("tx_gbps"),
@@ -1316,6 +1553,80 @@ def rdma_topology():
         if lst:
             nics_by_node[nid] = lst
     return {"nics": nics_by_node, "edges": edges, "lldp_seen": lldp_seen}
+
+
+def repartir_liens(apply=False):
+    """Rééquilibre les liens EXISTANTS entre les chemins disponibles.
+
+    Pourquoi c'est nécessaire et pas seulement confortable : l'allocation se fait à la CRÉATION du
+    lien. Ajouter un second port à un nœud déjà en service ne déplace donc rien — les liens en place
+    gardent leur chemin, le nouveau port reste à zéro, et le nœud affiche 20 Gb/s de capacité en
+    plafonnant à 10. Sans cette fonction, câbler la seconde interface ne servirait à rien tant que
+    les flux ne sont pas recréés à la main.
+
+    Algorithme : glouton décroissant (les liens les plus gros d'abord, chacun sur le chemin le moins
+    chargé à cet instant) — l'ordonnancement classique, et le seul qui donne un résultat stable quand
+    les débits sont hétérogènes. Un simple round-robin sur le NOMBRE de liens mettrait 3 flux UHD
+    face à 3 flux audio.
+
+    `apply=False` (défaut) : simule et retourne le plan, sans rien toucher. `apply=True` : écrit les
+    adresses et RÉ-ÉTABLIT les liens déplacés — ce qui détruit et recrée leurs conteneurs de
+    réplication, donc une COUPURE brève sur les flux concernés. Les liens qui ne bougent pas ne sont
+    pas ré-établis. Retourne {moves:[...], paths_before, paths_after, applied}."""
+    plans, couples = [], []
+    for l in db_list_rdma_links():
+        if (l.get("provider") or "verbs") != "verbs" or (l.get("status") or "") == "stopped":
+            continue
+        c = (l["src_node_id"], l["dst_node_id"])
+        if c not in couples:
+            couples.append(c)
+    out = {"moves": [], "paths_before": [], "paths_after": [], "applied": bool(apply)}
+    for couple in couples:
+        paths = _paths_between(*couple)
+        if len(paths) < 2:
+            continue                      # un seul chemin : rien à répartir
+        liens = [l for l in db_list_rdma_links()
+                 if (l["src_node_id"], l["dst_node_id"]) == couple
+                 and (l.get("provider") or "verbs") == "verbs"
+                 and (l.get("status") or "") != "stopped"]
+        for p in paths:
+            out["paths_before"].append({"src_node_id": couple[0], "dst_node_id": couple[1],
+                                        "subnet": p["subnet"], "load_gbps": p["load_gbps"],
+                                        "links": p["links"], "capacity_gbps": p["capacity_gbps"]})
+        # Repartir d'une ardoise vierge : on réaffecte TOUS les liens du couple, sinon le glouton
+        # hérite du déséquilibre qu'il est censé corriger.
+        charge = {p["subnet"]: 0.0 for p in paths}
+        cible = {p["subnet"]: p for p in paths}
+        for l in sorted(liens, key=lambda x: -_flow_bitrate_gbps(x)):
+            gbps = _flow_bitrate_gbps(l)
+            # Moins chargé d'abord ; à égalité, celui dont la capacité restante est la plus grande.
+            sub = min(charge, key=lambda s: (round(charge[s], 3),
+                                             -(cible[s]["capacity_gbps"] - charge[s]), s))
+            charge[sub] += gbps
+            p = cible[sub]
+            ini_avant, tgt_avant = _addrs_for_link(l)
+            if (ini_avant, tgt_avant) != (p["src"]["addr"], p["dst"]["addr"]):
+                out["moves"].append({"link_id": l["id"], "flow": l.get("src_flow"),
+                                     "gbps": round(gbps, 3),
+                                     "from": f"{ini_avant}→{tgt_avant}",
+                                     "to": f"{p['src']['addr']}→{p['dst']['addr']}",
+                                     "subnet": sub, "if": f"{p['src']['ifname']}↔{p['dst']['ifname']}"})
+                if apply:
+                    db_update_rdma_link(l["id"], src_addr=p["src"]["addr"], dst_addr=p["dst"]["addr"])
+                    _launch_etablir(l["id"])
+            elif apply:
+                # Déjà au bon endroit mais adresses implicites (lien d'avant la migration) : les figer
+                # pour que le prochain calcul de charge ne repose plus sur un repli.
+                if not (l.get("src_addr") and l.get("dst_addr")):
+                    db_update_rdma_link(l["id"], src_addr=p["src"]["addr"], dst_addr=p["dst"]["addr"])
+        for sub, g in charge.items():
+            out["paths_after"].append({"src_node_id": couple[0], "dst_node_id": couple[1],
+                                       "subnet": sub, "load_gbps": round(g, 3),
+                                       "capacity_gbps": cible[sub]["capacity_gbps"]})
+    if apply and out["moves"]:
+        db_add_alert(f"RDMA : {len(out['moves'])} lien(s) redistribué(s) entre les chemins "
+                     f"(coupure brève de leur réplication)", "info", kind="net")
+    return out
 
 
 # ─── Routes (auto-enregistrées par core_plugins.register_all_routes) ───────────
@@ -1332,6 +1643,13 @@ def register_routes(bp):
     @require_login
     def rdma_monitoring():
         return jsonify(monitoring_overview())
+
+    @bp.route("/api/rdma/rebalance", methods=["POST"])
+    @require_perm("containers.deploy")
+    def rdma_rebalance():
+        """Rééquilibre les liens entre les chemins. `{"apply": true}` pour exécuter — sinon simulation.
+        L'exécution ré-établit les liens déplacés : coupure brève de leur réplication."""
+        return jsonify({"ok": True, **repartir_liens(apply=bool((request.json or {}).get("apply")))})
 
     @bp.route("/api/rdma/links", methods=["POST"])
     @require_perm("containers.deploy")

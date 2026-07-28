@@ -52,6 +52,33 @@
         </table>
     </div>
 
+    <!-- ─── Chemins ───────────────────────────────────────────────────────────
+         Un nœud peut porter PLUSIEURS interfaces de rôle 'rdma' (agrégation : 2×10G face à 1×25G).
+         Le RDMA ne répartit pas une connexion entre deux ports — l'agrégat s'obtient en distribuant
+         les LIENS. Ce tableau existe pour rendre cette distribution VISIBLE : sans lui, un allocateur
+         qui entasserait tout sur un seul port serait indiscernable d'un fonctionnement normal. -->
+    <h2>{{ _('settings.rdma.paths.title') }}</h2>
+    <div class="form">
+        <table style="width:100%;border-collapse:collapse;font-size:0.84em;margin-bottom:var(--space-2)">
+            <thead>
+                <tr style="color:var(--text-muted);text-align:left;border-bottom:1px solid var(--border)">
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.direction') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.subnet') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.interfaces') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.links') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.load') }}</th>
+                </tr>
+            </thead>
+            <tbody id="rdma_paths_tbody">
+                <tr><td colspan="5" class="meta" style="padding:var(--space-1) var(--space-2)">—</td></tr>
+            </tbody>
+        </table>
+        <div style="display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap">
+            <button class="btn" onclick="rdmaRebalance(false)">{{ _('settings.rdma.paths.simulate') }}</button>
+            <span class="meta" id="rdma_rebalance_hint">{{ _('settings.rdma.paths.load_is_estimate') }}</span>
+        </div>
+    </div>
+
     <!-- ─── Nouveau lien ──────────────────────────────────────────────────── -->
     <h2>Nouveau lien</h2>
     <div class="form">
@@ -79,14 +106,20 @@
 <script>
 // ─── Service RDMA (réplication mxl-fabrics) ─────────────────────────────────
 let _rdmaContainers = [];
+let _rdmaNodes = [];
+
+// Onglet de SERVICE inclus dans settings.html : le `T` local de settings.html n'est pas garanti
+// visible ici (ordre des blocs <script>). `window.t` vient de layout.html, toujours présent.
+const _rdmaT = (k) => (window.t ? window.t(k) : k);
 
 async function rafraichirRdma() {
     try {
-        const [rs, rl, rc, rn] = await Promise.all([
+        const [rs, rl, rc, rn, rm] = await Promise.all([
             fetch('/api/settings'),
             fetch('/api/rdma/links'),
             fetch('/api/containers'),
             fetch('/api/nodes'),
+            fetch('/api/rdma/monitoring'),
         ]);
         if (rs.ok) {
             const s = await rs.json();
@@ -101,8 +134,86 @@ async function rafraichirRdma() {
         // /api/containers renvoie un TABLEAU brut ; /api/nodes renvoie {nodes:[...]}. Lire le body
         // une seule fois (le re-lire lève une exception → tout le rafraîchissement s'interrompait).
         if (rc.ok) { const d = await rc.json(); _rdmaContainers = Array.isArray(d) ? d : (d.containers || []); _rdmaFillContainers(); }
-        if (rn.ok) { const d = await rn.json(); _rdmaFillNodes(Array.isArray(d) ? d : (d.nodes || [])); }
+        if (rn.ok) { const d = await rn.json(); _rdmaNodes = Array.isArray(d) ? d : (d.nodes || []); _rdmaFillNodes(_rdmaNodes); }
+        if (rm.ok) { const d = await rm.json(); _rdmaRenderPaths((d && d.paths) || [], (d && d.nodes) || []); }
     } catch (e) { console.warn('RDMA rafraichir:', e); }
+}
+
+function _rdmaNodeName(id) {
+    const n = (_rdmaNodes || []).find(x => Number(x.id) === Number(id));
+    return n ? (n.name || n.host || ('#' + id)) : ('#' + id);
+}
+
+function _rdmaRenderPaths(paths, nodes) {
+    const tbody = document.getElementById('rdma_paths_tbody');
+    if (!tbody) return;
+    // Avertissements de configuration (deux ports sur le même sous-réseau) : les remonter EN TÊTE,
+    // parce que dans ce cas le tableau de charge ci-dessous décrit une répartition qui n'aura pas lieu.
+    const warns = (nodes || []).flatMap(n => (n.warnings || []).map(w => _rdmaNodeName(n.node_id) + ' : ' + w));
+    const hint = document.getElementById('rdma_rebalance_hint');
+    if (hint && warns.length) {
+        hint.innerHTML = warns.map(w => '<span style="color:var(--status-error-fg)">⚠ ' + w + '</span>').join('<br>');
+    }
+    if (!paths.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="meta" style="padding:var(--space-1) var(--space-2)">'
+                        + _rdmaT('settings.rdma.paths.none') + '</td></tr>';
+        return;
+    }
+    tbody.innerHTML = paths.map(p => {
+        const pct = p.capacity_gbps ? (p.load_gbps / p.capacity_gbps) : 0;
+        // Au-delà de la capacité c'est une perte annoncée, au-delà de 80 % il n'y a plus de marge
+        // pour un flux de plus : deux situations différentes, deux couleurs.
+        const col = pct > 1 ? 'var(--status-error-fg)' : (pct > 0.8 ? 'var(--status-warning-fg)' : 'var(--text)');
+        const cap = p.capacity_gbps ? p.capacity_gbps.toFixed(0) + ' Gb/s' : '?';
+        return '<tr style="border-bottom:1px solid var(--border)">'
+             + '<td style="padding:var(--space-1) var(--space-2)">' + _rdmaNodeName(p.src_node_id)
+             + ' → ' + _rdmaNodeName(p.dst_node_id) + '</td>'
+             + '<td style="padding:var(--space-1) var(--space-2)">' + p.subnet + '</td>'
+             + '<td style="padding:var(--space-1) var(--space-2)" class="meta">' + p.src_if + ' ↔ ' + p.dst_if + '</td>'
+             + '<td style="padding:var(--space-1) var(--space-2)">' + p.links + '</td>'
+             + '<td style="padding:var(--space-1) var(--space-2);color:' + col + '">'
+             + p.load_gbps.toFixed(2) + ' / ' + cap + '</td></tr>';
+    }).join('');
+}
+
+async function rdmaRebalance(apply) {
+    try {
+        const r = await fetch('/api/rdma/rebalance', {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({apply: !!apply})});
+        const j = await r.json();
+        if (!r.ok || !j.ok) {
+            if (typeof mxlToast === 'function') mxlToast(j.error || _rdmaT('settings.rdma.rebalance.failed'), 'error');
+            return;
+        }
+        if (!j.moves.length) {
+            if (typeof mxlToast === 'function') mxlToast(_rdmaT('settings.rdma.rebalance.already_balanced'), 'info');
+            rafraichirRdma();
+            return;
+        }
+        if (apply) {
+            if (typeof mxlToast === 'function')
+                mxlToast(_rdmaT('settings.rdma.rebalance.moved').replace('{n}', j.moves.length), 'success');
+            rafraichirRdma();
+            return;
+        }
+        // Simulation : on ANNONCE la coupure avant de la provoquer. Déplacer un lien détruit et recrée
+        // ses conteneurs de réplication — le flux répliqué s'interrompt le temps du rétablissement.
+        const detail = j.moves.map(m => '  • #' + m.link_id + ' ' + m.flow + ' (' + m.gbps.toFixed(2)
+                                        + ' Gb/s) → ' + m.if).join('\n');
+        const apres = j.paths_after.map(p => '  ' + p.subnet + ' : ' + p.load_gbps.toFixed(2)
+                                        + ' / ' + p.capacity_gbps.toFixed(0) + ' Gb/s').join('\n');
+        if (confirm(_rdmaT('settings.rdma.rebalance.plan').replace('{n}', j.moves.length) + '\n' + detail
+                    + '\n\n' + _rdmaT('settings.rdma.rebalance.load_after') + '\n' + apres
+                    + '\n\n' + _rdmaT('settings.rdma.rebalance.confirm'))) {
+            rdmaRebalance(true);
+        }
+    } catch (e) {
+        // Un `console.warn` seul faisait un bouton qui ne répond à RIEN de visible : c'est le cas si
+        // la route n'existe pas encore (orchestrateur pas redémarré) — la réponse 404 est du HTML,
+        // `r.json()` lève, et l'échec restait dans la console. Toujours le dire à l'écran.
+        console.warn('RDMA rebalance:', e);
+        if (typeof mxlToast === 'function') mxlToast(_rdmaT('settings.rdma.rebalance.unreachable'), 'error');
+    }
 }
 
 async function rdmaSaveSetting(key, val) {

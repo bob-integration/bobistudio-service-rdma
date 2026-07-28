@@ -1,7 +1,25 @@
 {
-  "version": "0.10.0",
-  "published_at": "2026-07-27",
+  "version": "0.11.0",
+  "published_at": "2026-07-28",
   "changes": {
+    "Agrégation multi-ports : répartir les liens, pas agréger les ports (0.11.0)": [
+      "Un nœud peut porter PLUSIEURS interfaces de rôle 'rdma'. Chaque lien reçoit à sa création un CHEMIN — une paire de ports partageant un sous-réseau — choisi comme le moins chargé (colonnes rdma_links.src_addr/dst_addr ; NULL = repli historique, les liens existants tournent sans resave).",
+      "LACP ne pouvait pas répondre au besoin : en RoCE une QP reste sur un seul port (un bond n'accélère aucune réplication donnée), et le RoCE-over-LAG est une fonction mlx5 absente du mlx4. L'agrégat s'obtient en distribuant les LIENS.",
+      "Charge estimée depuis flow_format (glouton décroissant — un round-robin sur le NOMBRE de liens mettrait 3 flux UHD face à 3 flux audio), et comptée PAR SENS : l'Ethernet étant full-duplex, aller et retour d'un même port sont deux budgets indépendants.",
+      "repartir_liens() + POST /api/rdma/rebalance : rééquilibre les liens EXISTANTS. Sans lui, ajouter un port à une installation en service ne déplace rien. Simule par défaut, annonce la coupure, applique sur confirmation.",
+      "Onglet RDMA : tableau des Chemins (charge/capacité par sens) et bouton de rééquilibrage — sans cette visibilité, un allocateur qui entasse tout sur un port est indiscernable du normal. Premier onglet de service passé en i18n (FR/EN)."
+    ],
+    "Trois pièges du multi-port, tous muets (0.11.0)": [
+      "arp_ignore : le défaut Linux fait annoncer une adresse locale depuis n'importe quelle interface — le pair apprend la MAC du port 1 pour l'adresse du port 2 et tout ressort par un fil. arp_ignore=1 / arp_announce=2 posés par install-node.sh ET rejoués à chaque établissement de lien (auto-réparation après ré-enrôlement).",
+      "Adresse secondaire captant le sous-réseau voisin : invisible en base (une seule ip_cidr par interface), détectée en lisant l'hôte. Signalée UNIQUEMENT si elle est aussi spécifique ou plus que celle du port légitime — le noyau routant au préfixe le plus long, un /16 à côté d'un /24 ne détourne rien et l'aurait signalé à tort.",
+      "Netdev résolu PAR PORT (ports/<n>/gid_attrs/ndevs/0) : mlx4 expose un device verbs à deux ports là où mlx5 en expose un par port. Résolu par device, les deux ports d'une ConnectX-3 recevaient le même nom et le second n'apparaissait jamais, alors qu'il transporte."
+    ],
+    "Corrections (0.11.0)": [
+      "database.RDMA_LINK_FIELDS : les colonnes src_addr/dst_addr manquaient à la liste blanche, donc db_add/db_update les jetaient EN SILENCE — le rééquilibrage s'exécutait, annonçait ses déplacements, et ne persistait rien (plan rejoué à l'identique, second port à 0 Gb/s). Les champs rejetés sont désormais loggés.",
+      "Onglet RDMA : un échec du rééquilibrage ne restait plus dans la console (route absente = 404 HTML, r.json() lève) — le bouton semblait ne rien faire. Message à l'écran dans tous les cas.",
+      "Capacité RDMA d'un nœud = SOMME des ports et non maximum : un nœud portant 20 Gb/s n'en annonce plus 10, ce qui faisait passer une saturation pour une surcharge inexpliquée.",
+      "Monitoring : débit ventilé PAR INTERFACE (6 Gb/s sur 20 peut être 6+0 ou 3+3 ; le total ne les distingue pas). Un port muet pendant qu'un autre du même nœud travaille est marqué comme tel."
+    ],
     "Détruire un producteur détruit ses liens (0.10.0)": [
       "La destruction d'un conteneur supprime désormais les liens RDMA dont il était la SOURCE (app/containers.py, même famille anti-orphelin que la libération des cœurs, du GPU et des réservations multicast). Un lien réplique le flux d'un producteur PRÉCIS : celui-ci détruit, le lien n'a plus d'objet — et un conteneur recréé plus tard en est un AUTRE (vmid neuf). Le laisser en attente faisait espérer un retour qui n'aura pas lieu, pendant que deux conteneurs de réplication tournaient à vide sur deux nœuds.",
       "Suppression en CASCADE, comme la suppression manuelle d'un lien : les consommateurs du flux répliqué sur le nœud destination sont décâblés d'abord, sinon ils restent branchés sur un flux que plus rien n'alimente.",
