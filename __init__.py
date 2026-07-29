@@ -482,7 +482,13 @@ def _flow_head(node, uuid):
         head = int(txt.split()[0])
     except (ValueError, IndexError):
         return None
-    return None if head == _MXL_UNDEFINED_INDEX else head
+    # 0 = en-tête NON INITIALISÉ (flux tout juste créé, avant le premier grain), jamais un index
+    # réel : l'index de grain MXL est dérivé du TEMPS, il ne repasse pas par zéro. Le rendre tel
+    # quel en faisait une base de comparaison, et le relevé suivant produisait un « avancement » de
+    # ~89 milliards de grains — l'index absolu. Le garde-fou de réplication y lisait une source qui
+    # galope devant un réplica figé, et ré-établissait le lien. En boucle, toute la nuit, chaque
+    # cycle recréant un conteneur : ce sont les gigaoctets de journal.
+    return None if head in (0, _MXL_UNDEFINED_INDEX) else head
 
 
 def _drop_replica_flow(node, uuid):
@@ -592,6 +598,15 @@ def _fabrics_spec(name, image, node, argv, devices):
         "devices": devices,                # rdma_cm + uverbs0..N (chaque --device crée le nœud + règle cgroup)
         "cap_add": ["IPC_LOCK"],           # enregistrement mémoire RDMA épinglée
         "ulimits": {"memlock": -1},        # pas de plafond memlock (pinning)
+        # JOURNAL BORNÉ. Un initiator SAIN écrit ~800 octets puis se tait. En ÉCHEC, il journalise
+        # par tentative d'écriture — donc à la cadence des grains — et le json-file de Docker n'a
+        # aucune limite par défaut : constaté au réveil, quatre logs de 1,6 à 2,5 Go sur un nœud,
+        # soit ~8 Go accumulés en une nuit. Le même piège avait déjà rempli un disque de nœud.
+        #
+        # 20 Mo × 3 fichiers = 60 Mo au pire par conteneur, ce qui garde largement de quoi
+        # diagnostiquer une boucle d'erreur tout en rendant la saturation du disque impossible.
+        # Le plafond vaut par conteneur, donc il tient aussi quand la réconciliation en crée dix.
+        "log": {"driver": "json-file", "opts": {"max-size": "20m", "max-file": "3"}},
     }
 
 
@@ -738,6 +753,10 @@ _cadence = {}               # link_id -> (grains/s observés sur la SOURCE, mono
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
 _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
+# Avancement maximal CRÉDIBLE entre deux relevés (~20 s). Vidéo 50 fps ≈ 1 000 grains ; audio à
+# ptime 125 µs ≈ 160 000. Large marge : on ne cherche pas à détecter une sous-cadence ici, seulement
+# à rejeter une valeur qui ne peut décrire aucune réalité physique.
+_DELTA_GRAINS_MAX = 1_000_000
 
 
 def _launch_etablir(link_id):
@@ -1239,6 +1258,17 @@ def verifier_liens():
                     db_add_alert(f"Lien RDMA #{lid} ({flow}) : plus aucun producteur n'alimente la "
                                  f"source sur {(src_node or {}).get('name') or '?'} — lien en attente",
                                  "info", kind="net")
+                    continue
+                # CEINTURE : un avancement physiquement impossible signe une base de comparaison
+                # corrompue, pas une réplication en panne. À 50 fps une source avance de ~1000
+                # grains entre deux relevés, et même un audio à ptime 125 µs reste sous 200 000.
+                # Un « delta » de plusieurs milliards ne décrit rien de réel — agir dessus, c'est
+                # ré-établir un lien sain sur la foi d'une lecture qu'on sait fausse. On repart
+                # d'un relevé neuf et on ne conclut pas ce tour-ci.
+                if _vu is not None and abs(_src_head - _vu[1]) > _DELTA_GRAINS_MAX:
+                    log.warning("RDMA #%s : progression aberrante (%d grains) — base de comparaison "
+                                "réinitialisée, aucune conclusion tirée", lid, _src_head - _vu[1])
+                    _progres[lid] = (now, _src_head, _dst_head)
                     continue
                 if _vu is not None and _src_head != _vu[1] and _dst_head == _vu[2]:
                     _tentatives = _stall_episode.get(lid, 0)

@@ -1,7 +1,13 @@
 {
-  "version": "0.15.0",
+  "version": "0.15.1",
   "published_at": "2026-07-28",
   "changes": {
+    "Boucle de ré-établissement et journaux de plusieurs Go (0.15.1)": [
+      "CAUSE : `_flow_head` se gardait de MXL_UNDEFINED_INDEX mais pas de 0. Un en-tête de flux tout juste créé est à zéro — et l'index de grain MXL étant dérivé du TEMPS, il ne vaut jamais 0 légitimement. Ce 0 servait de base de comparaison, et le relevé suivant produisait un « avancement » de ~89 milliards de grains, soit l'index absolu. Le garde-fou y lisait une source qui galope devant un réplica figé et ré-établissait le lien, en boucle. 111 fausses détections « réplication à l'arrêt » relevées en base.",
+      "Chaque cycle détruit et recrée un conteneur ; un initiator EN ÉCHEC journalise par tentative d'écriture, donc à la cadence des grains. Résultat au réveil : quatre journaux de 1,6 à 2,5 Go sur dl360-1, ~8 Go accumulés en une nuit. Un initiator SAIN, lui, écrit ~800 octets puis se tait.",
+      "CEINTURE : une progression supérieure à 1 000 000 de grains entre deux relevés (~20 s) est physiquement impossible — 50 fps en donne ~1 000, un audio à ptime 125 µs ~160 000. Elle signe une base corrompue, pas une panne : on réinitialise le relevé et on ne conclut rien ce tour-ci, au lieu d'agir sur une lecture qu'on sait fausse.",
+      "JOURNAL BORNÉ : les conteneurs de réplication déclarent enfin `--log-opt max-size=20m max-file=3`. Le json-file de Docker n'a aucune limite par défaut, et le même piège avait déjà rempli le disque d'un nœud. 60 Mo au pire par conteneur : de quoi diagnostiquer une boucle d'erreur, jamais de quoi saturer un disque."
+    ],
     "Bascule sur panne de chemin + surveillance de capacité (0.15.0)": [
       "`basculer_chemins_morts()` : un port qui tombe voyait ses liens retenter indéfiniment sur un fil mort pendant que l'autre chemin avait de la place — deux ports agrégés donnaient de l'agrégat, jamais de la redondance. Les liens d'un chemin mort sont désormais déplacés sur le survivant le moins chargé.",
       "Chemin mort = PREUVE POSITIVE (deux ports relevés, l'un non-ACTIVE). Un nœud sans relevé de santé n'est jamais lu comme « ports morts » : une sonde muette provoquerait sinon une vraie coupure de liens sains.",
