@@ -1383,6 +1383,89 @@ def ensure_lldpd(node):
     return (ok, "lldpd prêt" if ok else (err or out or "échec install lldpd")[:160])
 
 
+# Driver Ethernet → module IB qui expose le device verbs. MÊME table que la sonde NIC
+# (`app/routes/shared.py:RDMA_MODS`) — les deux doivent bouger ensemble : l'une décide de ce que la
+# page AFFICHE comme capacité, l'autre de ce qu'on INSTALLE.
+RDMA_IB_MODULES = {
+    "mlx5_core": ("mlx5_ib", "RoCE (Mellanox)"),
+    "mlx4_en":   ("mlx4_ib", "RoCE (Mellanox CX-3)"),
+    "mlx4_core": ("mlx4_ib", "RoCE (Mellanox CX-3)"),
+    "ice":       ("irdma",   "irdma (Intel)"),
+    "irdma":     ("irdma",   "irdma (Intel)"),
+    "i40e":      ("irdma",   "irdma (Intel)"),
+    "bnxt_en":   ("bnxt_re", "RoCE (Broadcom)"),
+    "qede":      ("qedr",    "RoCE (Marvell)"),
+}
+
+# Charge le module IB de la carte et GRAVE le chargement (modules-load.d) pour qu'il survive au
+# reboot. `%MOD%`/`%IF%` substitués. Sorties : `RES|<code>|<détail>`.
+#   ok_already  device verbs déjà là (rien à faire)
+#   ok_loaded   module chargé → device verbs apparu
+#   no_module   le module n'existe pas sur ce noyau
+#   no_verbs    module chargé mais AUCUN device verbs (la carte n'expose pas de fonction RoCE)
+# ⚠ On ne DÉCHARGE jamais : `modprobe -r bnxt_re` emporte `bnxt_en` avec lui (dépendance devenue
+# inutilisée) et fait DISPARAÎTRE les netdev Ethernet de la carte. Vécu sur r620-1.
+_RDMA_STACK_SCRIPT = (
+    'IF=%IF%; MOD=%MOD%; D=/sys/class/net/$IF/device/infiniband; '
+    '[ -d "$D" ] && { echo "RES|ok_already|$MOD"; exit 0; }; '
+    'modinfo -F filename "$MOD" >/dev/null 2>&1 || { echo "RES|no_module|$MOD"; exit 0; }; '
+    'modprobe "$MOD" 2>&1 | head -3; sleep 2; '
+    # Gravure SEULEMENT si un device verbs est apparu : persister un module qui n'a rien produit
+    # (carte dont le RoCE est désactivé en NVRAM) encombrerait le boot sans rien apporter.
+    '[ -d "$D" ] || { echo "RES|no_verbs|$MOD|aux=$(ls /sys/bus/auxiliary/devices/ 2>/dev/null | wc -l)"; exit 0; }; '
+    'mkdir -p /etc/modules-load.d 2>/dev/null; '
+    'grep -qxF "$MOD" /etc/modules-load.d/bobi-rdma.conf 2>/dev/null || '
+    '  echo "$MOD" >> /etc/modules-load.d/bobi-rdma.conf; '
+    'echo "RES|ok_loaded|$MOD"'
+)
+
+
+def _iface_driver(node, ifname):
+    """Driver noyau de `ifname` sur le nœud ('' si indéterminable)."""
+    rc, out, _ = node_driver.host_exec(
+        node, "basename $(readlink -f /sys/class/net/%s/device/driver 2>/dev/null) 2>/dev/null"
+              % shlex.quote(ifname), timeout=15)
+    return (out or "").strip() if rc == 0 else ""
+
+
+def ensure_rdma_stack(node, ifname):
+    """Rend une carte RÉELLEMENT capable de RoCE : charge le module IB correspondant à son driver
+    (mlx5_ib / bnxt_re / irdma…), grave le chargement pour le prochain boot, et VÉRIFIE qu'un device
+    verbs est bien apparu. Idempotent.
+
+    C'est le pendant « installation » de l'activation du rôle rdma : sans device verbs, aucun lien
+    de réplication n'est possible — et jusqu'ici l'utilisateur pouvait activer le rôle sans que rien
+    ne le lui dise. Retourne (ok, code, detail) où `code` ∈ ok_already | ok_loaded | no_module |
+    no_verbs | no_driver | unknown_driver | unreachable. `ok` = un device verbs EXISTE au retour."""
+    if not (node or {}).get("agent_url"):
+        return (False, "unreachable", "nœud sans agent — impossible de préparer la pile RDMA")
+    drv = _iface_driver(node, ifname)
+    if not drv:
+        return (False, "no_driver", "driver de %s introuvable sur le nœud" % ifname)
+    mod, kind = RDMA_IB_MODULES.get(drv, (None, None))
+    if not mod:
+        return (False, "unknown_driver",
+                "driver %s : aucune pile RDMA connue pour cette carte" % drv)
+    script = (_RDMA_STACK_SCRIPT.replace("%IF%", shlex.quote(ifname))
+                                .replace("%MOD%", shlex.quote(mod)))
+    rc, out, err = node_driver.host_exec(node, script, timeout=90)
+    line = next((l for l in (out or "").splitlines() if l.startswith("RES|")), "")
+    if rc != 0 or not line:
+        return (False, "unreachable", (err or out or "sonde RDMA sans réponse")[:200])
+    parts = line.split("|")
+    code = parts[1] if len(parts) > 1 else "no_verbs"
+    detail = {
+        "ok_already": "pile %s déjà en place (%s)" % (mod, kind),
+        "ok_loaded":  "module %s chargé et gravé pour le prochain démarrage (%s)" % (mod, kind),
+        "no_module":  "module %s absent de ce noyau — installer le paquet de pilotes RDMA du "
+                      "constructeur" % mod,
+        "no_verbs":   "module %s chargé, mais la carte n'expose AUCUNE fonction RoCE : elle est à "
+                      "activer dans la configuration de la carte elle-même (BIOS/NVRAM du "
+                      "constructeur, réglage RDMA/RoCE par port)" % mod,
+    }.get(code, line)
+    return (code in ("ok_already", "ok_loaded"), code, detail)
+
+
 def _stats_interval():
     try:
         return int(_settings.get("rdma_stats_interval_s") or 10)
@@ -1451,7 +1534,12 @@ def _mesure_noeud(node):
     if not rdma_ifs:
         return None
     ifs_sh = " ".join(shlex.quote(x) for x in sorted(rdma_ifs))
-    rc, out, _ = node_driver.host_exec(node, _IB_PROBE + "\n" + _LLDP_PROBE.replace("%IFS%", ifs_sh), timeout=20)
+    # ⚠ `_IB_PROBE` dans un SOUS-SHELL : il commence par `cd /sys/class/infiniband || exit 0`, et sur
+    # un nœud sans pile RDMA cet `exit` tuait le script ENTIER — la sonde LLDP concaténée derrière ne
+    # tournait jamais. Résultat : relevé vide, `_mesure_noeud` → None, nœud absent de la Vue
+    # d'ensemble sans un mot, alors que MAC/IP/voisin étaient parfaitement lisibles.
+    rc, out, _ = node_driver.host_exec(
+        node, "(" + _IB_PROBE + ")\n" + _LLDP_PROBE.replace("%IFS%", ifs_sh), timeout=20)
     if rc != 0:
         return None
     # Voisins LLDP + MAC locale, par ifname (lignes « IF| »).
@@ -1716,6 +1804,22 @@ def rdma_topology():
                         "state": d.get("state"), "rate_gbps": d.get("rate_gbps"),
                         "rx_gbps": d.get("rx_gbps"), "tx_gbps": d.get("tx_gbps"),
                         "mac": d.get("mac"), "link": link})
+        # NIC DÉCLARÉES en rôle rdma dont aucun device verbs n'est remonté : les faire figurer quand
+        # même, marquées `no_verbs`. Sans ça le nœud disparaissait purement et simplement du plan
+        # RDMA — l'absence de câble se lisait « pas branché » au lieu de « cette carte ne fait pas
+        # de RoCE ». Une carte muette doit se voir, pas s'effacer.
+        # …mais seulement si le nœud a VRAIMENT été mesuré (relevé en cache, ou mis en quarantaine
+        # faute de device). Tant qu'aucune passe n'a eu lieu (démarrage), on ne sait pas — et une
+        # alarme fondée sur une absence de mesure est une fausse alarme.
+        mesure = (nid in cache) or (nid in _absent)
+        vus = {e.get("ifname") for e in lst}
+        for i in (db_get_node_interfaces(nid) if mesure else []):
+            if (i.get("role") or "") != "rdma" or i.get("ifname") in vus:
+                continue
+            lst.append({"ifname": i.get("ifname"), "ip": i.get("ip_cidr"), "state": None,
+                        "rate_gbps": None, "rx_gbps": None, "tx_gbps": None, "mac": None,
+                        "no_verbs": True, "link": {"type": "unknown", "peer_node_id": None,
+                                                   "label": None}})
         if lst:
             nics_by_node[nid] = lst
     return {"nics": nics_by_node, "edges": edges, "lldp_seen": lldp_seen}
