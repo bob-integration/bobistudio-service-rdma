@@ -1407,17 +1407,55 @@ RDMA_IB_MODULES = {
 # inutilisée) et fait DISPARAÎTRE les netdev Ethernet de la carte. Vécu sur r620-1.
 _RDMA_STACK_SCRIPT = (
     'IF=%IF%; MOD=%MOD%; D=/sys/class/net/$IF/device/infiniband; '
-    '[ -d "$D" ] && { echo "RES|ok_already|$MOD"; exit 0; }; '
-    'modinfo -F filename "$MOD" >/dev/null 2>&1 || { echo "RES|no_module|$MOD"; exit 0; }; '
+    # ⚠ L'INDEX DU NETDEV EST RELEVÉ AVANT/APRÈS. Charger le module IB peut faire RÉ-ENREGISTRER
+    # l'interface Ethernet par son driver : elle revient alors administrativement DOWN et SANS
+    # adresse, avec un ifindex neuf. Constaté le 2026-08-03 sur deux Broadcom NetXtreme-E —
+    # `renamed from eth0` suivi du bandeau `bnxt_re`, ifindex 4 → 149. C'est le seul signe
+    # observable, et sans lui la réparation ne peut pas être décidée.
+    'IDX0=$(cat /sys/class/net/$IF/ifindex 2>/dev/null); '
+    '[ -d "$D" ] && { echo "RES|ok_already|$MOD|idx=$IDX0:$IDX0"; exit 0; }; '
+    'modinfo -F filename "$MOD" >/dev/null 2>&1 || { echo "RES|no_module|$MOD|idx=$IDX0:$IDX0"; exit 0; }; '
     'modprobe "$MOD" 2>&1 | head -3; sleep 2; '
+    'IDX1=$(cat /sys/class/net/$IF/ifindex 2>/dev/null); '
     # Gravure SEULEMENT si un device verbs est apparu : persister un module qui n'a rien produit
     # (carte dont le RoCE est désactivé en NVRAM) encombrerait le boot sans rien apporter.
-    '[ -d "$D" ] || { echo "RES|no_verbs|$MOD|aux=$(ls /sys/bus/auxiliary/devices/ 2>/dev/null | wc -l)"; exit 0; }; '
+    # Et on le DÉCHARGE dans la foulée : laisser en RAM un module qui n'a rien produit, c'est
+    # garder l'effet de bord (netdev recréé) sans la contrepartie, jusqu'au prochain reboot.
+    '[ -d "$D" ] || { rmmod "$MOD" 2>/dev/null; IDX1=$(cat /sys/class/net/$IF/ifindex 2>/dev/null); '
+    '  echo "RES|no_verbs|$MOD|idx=$IDX0:$IDX1|aux=$(ls /sys/bus/auxiliary/devices/ 2>/dev/null | wc -l)"; exit 0; }; '
     'mkdir -p /etc/modules-load.d 2>/dev/null; '
     'grep -qxF "$MOD" /etc/modules-load.d/bobi-rdma.conf 2>/dev/null || '
     '  echo "$MOD" >> /etc/modules-load.d/bobi-rdma.conf; '
-    'echo "RES|ok_loaded|$MOD"'
+    'echo "RES|ok_loaded|$MOD|idx=$IDX0:$IDX1"'
 )
+
+
+def _restaurer_iface(node, ifname):
+    """Remet l'interface dans l'état DÉCLARÉ (montée + adresse), après un chargement de module.
+
+    Charger le module IB peut détruire la configuration réseau dont le RDMA a précisément besoin :
+    le netdev est ré-enregistré, il revient DOWN et sans adresse. Le fichier gravé dans
+    `/etc/network/interfaces.d` est correct, mais il n'est relu que par `ifup -a` AU DÉMARRAGE —
+    or personne ne redémarre un nœud pour activer un rôle. Deux cartes câblées et parfaitement
+    fonctionnelles (25 Gb/s, vérifié après réparation) sont ainsi restées invisibles trois jours,
+    comptées comme « pas de câble » : une interface éteinte ne laisse lire NI sa porteuse NI
+    l'EEPROM de son module, si bien que le diagnostic accuse le câblage.
+
+    Rejoué systématiquement après un modprobe, jamais « au cas où » : `ensure_iface_ip` est
+    idempotent (« File exists » toléré). Retourne (ok, msg) ou (None, "") s'il n'y a rien à poser.
+    """
+    cidr = ""
+    try:
+        for i in (db_get_node_interfaces(node["id"]) or []):
+            if (i.get("ifname") or "") == ifname:
+                cidr = (i.get("ip_cidr") or "").strip()
+                break
+    except Exception as e:
+        log.debug("rdma._restaurer_iface(%s/%s): lecture interface: %s", node.get("id"), ifname, e)
+    if not cidr:
+        return (None, "")
+    from app import docker_driver as _dd
+    return _dd.ensure_iface_ip(node, ifname, cidr, persist=True)
 
 
 def _iface_driver(node, ifname):
@@ -1454,15 +1492,54 @@ def ensure_rdma_stack(node, ifname):
         return (False, "unreachable", (err or out or "sonde RDMA sans réponse")[:200])
     parts = line.split("|")
     code = parts[1] if len(parts) > 1 else "no_verbs"
+    idx0, idx1 = "", ""
+    for p in parts[2:]:
+        if p.startswith("idx="):
+            a, _, b = p[4:].partition(":")
+            idx0, idx1 = a.strip(), b.strip()
+    recree = bool(idx0 and idx1 and idx0 != idx1)
+
+    # ── RÉPARER CE QUE LE CHARGEMENT A CASSÉ ────────────────────────────────────────────────
+    # Systématiquement après un modprobe, quel que soit le verdict RoCE : c'est justement quand
+    # la pile n'aboutit PAS que l'appelant abandonne (409) et que personne ne repose l'adresse.
+    repare = ""
+    if code in ("ok_loaded", "no_verbs"):
+        ok_ip, msg_ip = _restaurer_iface(node, ifname)
+        if ok_ip is None:
+            repare = ""
+        elif ok_ip:
+            repare = (" ; interface RECRÉÉE par le chargement du module (ifindex %s → %s) et "
+                      "remise dans son état déclaré (%s, montée)" % (idx0, idx1, msg_ip)) if recree \
+                     else " ; configuration de l'interface confirmée (%s)" % msg_ip
+        else:
+            repare = (" ; ⚠ l'interface a été recréée par le chargement du module et n'a PAS pu "
+                      "être reconfigurée (%s) — elle est probablement éteinte et sans adresse" % msg_ip)
+        if recree:
+            try:
+                db_add_alert(
+                    "Préparation RDMA de %s sur %s : charger %s a RÉ-ENREGISTRÉ l'interface "
+                    "(ifindex %s → %s), qui est revenue éteinte et sans adresse.%s"
+                    % (ifname, node.get("name") or node.get("host"), mod, idx0, idx1,
+                       " Elle a été remise en état." if (ok_ip) else
+                       " ELLE EST RESTÉE DANS CET ÉTAT."),
+                    "warning" if ok_ip else "error",
+                    node_id=node.get("id"), kind="net")
+            except Exception as e:
+                log.debug("rdma: alerte recréation iface: %s", e)
+
     detail = {
         "ok_already": "pile %s déjà en place (%s)" % (mod, kind),
         "ok_loaded":  "module %s chargé et gravé pour le prochain démarrage (%s)" % (mod, kind),
         "no_module":  "module %s absent de ce noyau — installer le paquet de pilotes RDMA du "
                       "constructeur" % mod,
+        # Le message DIT ce qui a été fait à la machine : le module a été déchargé et l'interface
+        # remise d'aplomb. Un refus qui laisse le nœud en plus mauvais état que celui où on l'a
+        # trouvé est pire qu'un refus, et c'est ce qui se passait.
         "no_verbs":   "module %s chargé, mais la carte n'expose AUCUNE fonction RoCE : elle est à "
                       "activer dans la configuration de la carte elle-même (BIOS/NVRAM du "
-                      "constructeur, réglage RDMA/RoCE par port)" % mod,
-    }.get(code, line)
+                      "constructeur, réglage RDMA/RoCE par port). Le module a été DÉCHARGÉ (il "
+                      "n'apportait rien et son chargement perturbe l'interface)" % mod,
+    }.get(code, line) + repare
     return (code in ("ok_already", "ok_loaded"), code, detail)
 
 
