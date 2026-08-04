@@ -234,21 +234,35 @@ def _paths_between(src_node_id, dst_node_id):
 
 
 def _alloc_path(src_node_id, dst_node_id, want_gbps):
-    """Choisit le chemin le moins chargé entre deux nœuds. Retourne (src_addr, dst_addr, path) ou
-    (None, None, None) si aucun sous-réseau commun. Alerte — sans refuser — quand le chemin retenu
-    passe au-dessus de sa capacité : à ce stade tous les chemins sont pleins, refuser le lien
-    n'arrangerait rien, mais l'exploitant DOIT le savoir avant de constater des pertes."""
+    """Choisit le chemin le moins chargé et VIVANT entre deux nœuds.
+    Retourne (src_addr, dst_addr, path, raison) — les trois premiers à None en cas de refus.
+
+    On écarte les chemins dont un port est prouvé HORS SERVICE. Établir un lien sur un fil
+    débranché ne produit rien d'autre que deux conteneurs qui échouent, retentés à chaque passe de
+    réconciliation : constaté avec neuf liens partant d'un port « No cable », en échec permanent.
+    Le service SAIT que le port n'a pas de porteuse — encore fallait-il le lui demander.
+
+    TRI-ÉTAT respecté : seul un chemin prouvé mort est écarté. Un chemin dont on ignore l'état
+    (relevé de santé absent, nœud pas encore sondé) reste candidat, en second choix — bloquer sur
+    une sonde muette empêcherait tout câblage après un redémarrage de l'orchestrateur."""
     paths = _paths_between(src_node_id, dst_node_id)
     if not paths:
-        return (None, None, None)
-    p = paths[0]
+        return (None, None, None, "aucun sous-réseau RDMA commun")
+    vivants = [x for x in paths if _chemin_vivant(src_node_id, dst_node_id, x) is True]
+    inconnus = [x for x in paths if _chemin_vivant(src_node_id, dst_node_id, x) is None]
+    candidats = vivants or inconnus
+    if not candidats:
+        morts = ", ".join("%s (%s↔%s)" % (x["subnet"], x["src"]["ifname"], x["dst"]["ifname"])
+                          for x in paths)
+        return (None, None, None, "tous les chemins sont hors service : %s" % morts)
+    p = candidats[0]
     if p["capacity_gbps"] and p["load_gbps"] + want_gbps > p["capacity_gbps"]:
         db_add_alert(
             f"RDMA : chemin {p['subnet']} sur-souscrit — {p['load_gbps'] + want_gbps:.1f} Gb/s "
             f"demandés pour {p['capacity_gbps']:.0f} Gb/s de capacité "
             f"({p['src']['ifname']} ↔ {p['dst']['ifname']}). Des pertes sont probables.",
             "warning", node_id=src_node_id, kind="net")
-    return (p["src"]["addr"], p["dst"]["addr"], p)
+    return (p["src"]["addr"], p["dst"]["addr"], p, None)
 
 
 def _image_for_node(node):
@@ -641,15 +655,16 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
         # Un lien = UN chemin, figé maintenant : l'allocateur répartit les liens entre les paires de
         # ports quand un nœud en porte plusieurs. Sur un nœud mono-port (le cas courant) il n'y a
         # qu'un candidat et le résultat est celui d'avant.
-        src_addr, dst_addr, path = _alloc_path(src_node_id, dst_node_id, _flow_bitrate_gbps(
+        src_addr, dst_addr, path, raison = _alloc_path(src_node_id, dst_node_id, _flow_bitrate_gbps(
             {"kind": kind, "flow_format": None}))
         if not src_addr:
             if not (_rdma_ifaces(src_node_id) and _rdma_ifaces(dst_node_id)):
                 return (False, "interface de rôle 'rdma' manquante (source/destination) pour le provider verbs")
-            # Les deux nœuds ONT une interface rdma mais aucune paire ne partage de sous-réseau : le
-            # dire, plutôt que de laisser l'établissement échouer plus loin sur un timeout opaque.
-            return (False, "aucun sous-réseau RDMA commun entre les deux nœuds "
-                           "(vérifier les IP des interfaces de rôle 'rdma')")
+            # Motif EXACT plutôt qu'un timeout opaque 25 s plus tard : sous-réseau commun absent,
+            # ou tous les chemins hors service — auquel cas la raison NOMME les ports débranchés,
+            # seule information qui mène à l'action (rebrancher un câble).
+            return (False, raison or "aucun sous-réseau RDMA commun entre les deux nœuds "
+                                     "(vérifier les IP des interfaces de rôle 'rdma')")
         log.info("RDMA : %s → nœud %s via %s (%s ↔ %s, %.1f/%.0f Gb/s engagés)", src_flow, dst_node_id,
                  path["subnet"], path["src"]["ifname"], path["dst"]["ifname"],
                  path["load_gbps"], path["capacity_gbps"])
@@ -1805,13 +1820,21 @@ def monitoring_overview():
         if couple in vus:
             continue
         vus.add(couple)
-        for p in _paths_between(*couple):
+        _ps = _paths_between(*couple)
+        _vivants = sum(1 for p in _ps if _chemin_vivant(couple[0], couple[1], p) is True)
+        for p in _ps:
             paths_out.append({"src_node_id": couple[0], "dst_node_id": couple[1],
                               "subnet": p["subnet"],
                               "src_if": p["src"]["ifname"], "dst_if": p["dst"]["ifname"],
                               "src_addr": p["src"]["addr"], "dst_addr": p["dst"]["addr"],
                               "capacity_gbps": p["capacity_gbps"],
-                              "load_gbps": p["load_gbps"], "links": p["links"]})
+                              "load_gbps": p["load_gbps"], "links": p["links"],
+                              # État du chemin (tri-état) et REDONDANCE du couple. Un couple qui
+                              # n'a qu'un seul chemin vivant n'a AUCUN secours : la bascule sur
+                              # panne, qui existe, ne pourra rien faire le jour où ce port tombe.
+                              # Le dire AVANT la panne, pas après — c'est le seul moment utile.
+                              "alive": _chemin_vivant(couple[0], couple[1], p),
+                              "peer_alive": _vivants})
     running = sum(1 for l in links if l.get("status") == "running")
     return {"enabled": _enabled(), "links": links, "nodes": nodes_out, "paths": paths_out,
             "totals": {"links_running": running, "links_total": len(links),
@@ -1953,6 +1976,7 @@ def _cablage_flotte():
 
 _surcharge_state = {}   # (src, dst, subnet) → était en dépassement au dernier passage
 _chemin_mort_state = {} # (src, dst, subnet) → était mort au dernier passage
+_couple_ko_state = {}   # (src, dst) → n'avait plus AUCUN chemin vivant au dernier passage
 
 
 def _chemin_vivant(src_nid, dst_nid, path):
@@ -2010,6 +2034,21 @@ def basculer_chemins_morts():
                              f"secours — lancer un rééquilibrage pour les répartir à nouveau.",
                              "info", node_id=src_nid, kind="net")
             _chemin_mort_state[cle] = mort
+        # Couple ENTIÈREMENT coupé : aucun chemin vivant. Une alerte par COUPLE et par transition,
+        # pas une par lien — neuf liens qui échouent sur le même câble débranché, ce sont neuf fois
+        # la même information et une seule action. Le message NOMME les ports, seule donnée qui mène
+        # au geste à faire.
+        cle_ko = (src_nid, dst_nid)
+        aucun = bool(morts) and not vivants
+        if aucun and not _couple_ko_state.get(cle_ko):
+            ports = ", ".join("%s↔%s" % (x["src"]["ifname"], x["dst"]["ifname"]) for x in morts)
+            db_add_alert(f"RDMA : plus aucun chemin entre les nœuds {src_nid} et {dst_nid} — "
+                         f"port(s) hors service : {ports}. Les liens ne peuvent pas s'établir.",
+                         "error", node_id=src_nid, kind="net")
+        elif _couple_ko_state.get(cle_ko) and not aucun:
+            db_add_alert(f"RDMA : un chemin est revenu entre les nœuds {src_nid} et {dst_nid}",
+                         "info", node_id=src_nid, kind="net")
+        _couple_ko_state[cle_ko] = aucun
         if not morts or not vivants:
             continue                          # rien de mort, ou plus rien de vivant : on subit
         # Compte PAR COUPLE : `deplaces` cumule tous les couples, s'en servir pour le message
@@ -2111,6 +2150,11 @@ def reconcilier_cables(force=False):
         src_vmid, src_nid = src
         if int(src_nid) == int(dst_nid):
             continue                       # même nœud : le bus MXL local suffit
+        # Couple sans aucun chemin vivant : inutile d'y retourner toutes les 30 s. Le refus est déjà
+        # signalé une fois par `basculer_chemins_morts` ; réessayer ne ferait qu'empiler des échecs
+        # dans le journal sans rapprocher qui que ce soit du câble à rebrancher.
+        if _couple_ko_state.get((src_nid, dst_nid)):
+            continue
         ok, r = ensure_cable_link(src_nid, src_vmid, shm, dst_nid, kind=kind)
         deja.add((shm, int(dst_nid)))      # ne pas retenter dans la même passe
         if ok:

@@ -1,7 +1,13 @@
 {
-  "version": "0.15.1",
+  "version": "0.16.0",
   "published_at": "2026-07-28",
   "changes": {
+    "Refus des chemins morts + visibilité de la redondance (0.16.0)": [
+      "`_alloc_path` écarte les chemins dont un port est PROUVÉ hors service. Constaté sur le parc : neuf liens partant d'un port « No cable », chacun démarrant deux conteneurs qui échouent, retentés à chaque passe. Le service savait que le port n'avait pas de porteuse — rien ne le lui demandait. Le refus porte une raison qui NOMME les ports, seule information menant au geste utile (rebrancher).",
+      "TRI-ÉTAT respecté : seul un chemin prouvé mort est écarté. Un chemin d'état inconnu (relevé absent, nœud pas encore sondé) reste candidat en second choix — bloquer sur une sonde muette empêcherait tout câblage après un redémarrage.",
+      "Alerte par COUPLE et par transition quand plus aucun chemin ne relie deux nœuds : neuf liens en échec sur le même câble, c'est neuf fois la même information et une seule action. La réconciliation cesse d'insister sur un couple entièrement coupé.",
+      "Onglet RDMA : colonne État par chemin (vivant / hors service / inconnu) et mention « sans secours » sur un couple qui n'a qu'un seul chemin vivant. La bascule sur panne existe, mais elle ne peut rien quand il n'y a nulle part où basculer — le dire à froid, pas pendant l'incident."
+    ],
     "Boucle de ré-établissement et journaux de plusieurs Go (0.15.1)": [
       "CAUSE : `_flow_head` se gardait de MXL_UNDEFINED_INDEX mais pas de 0. Un en-tête de flux tout juste créé est à zéro — et l'index de grain MXL étant dérivé du TEMPS, il ne vaut jamais 0 légitimement. Ce 0 servait de base de comparaison, et le relevé suivant produisait un « avancement » de ~89 milliards de grains, soit l'index absolu. Le garde-fou y lisait une source qui galope devant un réplica figé et ré-établissait le lien, en boucle. 111 fausses détections « réplication à l'arrêt » relevées en base.",
       "Chaque cycle détruit et recrée un conteneur ; un initiator EN ÉCHEC journalise par tentative d'écriture, donc à la cadence des grains. Résultat au réveil : quatre journaux de 1,6 à 2,5 Go sur dl360-1, ~8 Go accumulés en une nuit. Un initiator SAIN, lui, écrit ~800 octets puis se tait.",

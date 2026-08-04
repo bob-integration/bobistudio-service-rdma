@@ -73,12 +73,13 @@
                     <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.direction') }}</th>
                     <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.subnet') }}</th>
                     <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.interfaces') }}</th>
+                    <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.state') }}</th>
                     <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.links') }}</th>
                     <th style="padding:var(--space-1) var(--space-2)">{{ _('settings.rdma.paths.load') }}</th>
                 </tr>
             </thead>
             <tbody id="rdma_paths_tbody">
-                <tr><td colspan="5" class="meta" style="padding:var(--space-1) var(--space-2)">—</td></tr>
+                <tr><td colspan="6" class="meta" style="padding:var(--space-1) var(--space-2)">—</td></tr>
             </tbody>
         </table>
         <div style="display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap">
@@ -177,7 +178,7 @@ function _rdmaRenderPaths(paths, nodes) {
         hint.innerHTML = warns.map(w => '<span style="color:var(--status-error-fg)">⚠ ' + w + '</span>').join('<br>');
     }
     if (!paths.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="meta" style="padding:var(--space-1) var(--space-2)">'
+        tbody.innerHTML = '<tr><td colspan="6" class="meta" style="padding:var(--space-1) var(--space-2)">'
                         + _rdmaT('settings.rdma.paths.none') + '</td></tr>';
         return;
     }
@@ -187,11 +188,20 @@ function _rdmaRenderPaths(paths, nodes) {
         // pour un flux de plus : deux situations différentes, deux couleurs.
         const col = pct > 1 ? 'var(--status-error-fg)' : (pct > 0.8 ? 'var(--status-warning-fg)' : 'var(--text)');
         const cap = p.capacity_gbps ? p.capacity_gbps.toFixed(0) + ' Gb/s' : '?';
+        // État du chemin, et surtout ABSENCE DE SECOURS. Un couple à un seul chemin vivant n'a
+        // aucune redondance : la bascule sur panne ne pourra rien le jour où ce port tombera. Le
+        // dire ici, à froid, plutôt que de le découvrir pendant l'incident.
+        const et = p.alive === true ? `<span style="color:var(--status-running-fg)">${_rdmaT('settings.rdma.paths.alive')}</span>`
+                 : p.alive === false ? `<span style="color:var(--status-error-fg)">${_rdmaT('settings.rdma.paths.dead')}</span>`
+                 : `<span class="meta">${_rdmaT('settings.rdma.paths.unknown_state')}</span>`;
+        const seul = (p.peer_alive != null && p.peer_alive <= 1)
+            ? ` <span class="meta" title="${_rdmaT('settings.rdma.paths.no_backup_tip')}">· ${_rdmaT('settings.rdma.paths.no_backup')}</span>` : '';
         return '<tr style="border-bottom:1px solid var(--border)">'
              + '<td style="padding:var(--space-1) var(--space-2)">' + _rdmaNodeName(p.src_node_id)
              + ' → ' + _rdmaNodeName(p.dst_node_id) + '</td>'
              + '<td style="padding:var(--space-1) var(--space-2)">' + p.subnet + '</td>'
              + '<td style="padding:var(--space-1) var(--space-2)" class="meta">' + p.src_if + ' ↔ ' + p.dst_if + '</td>'
+             + '<td style="padding:var(--space-1) var(--space-2)">' + et + seul + '</td>'
              + '<td style="padding:var(--space-1) var(--space-2)">' + p.links + '</td>'
              + '<td style="padding:var(--space-1) var(--space-2);color:' + col + '">'
              + p.load_gbps.toFixed(2) + ' / ' + cap + '</td></tr>';
