@@ -2108,6 +2108,40 @@ def verifier_surcharge():
             _surcharge_state[cle] = trop
 
 
+def purger_liens_orphelins():
+    """Supprime les liens dont une extrémité n'existe PLUS dans `nodes`. Renvoie le nombre purgé.
+
+    Filet de sécurité derrière `db_delete_node` (qui les supprime désormais à la source) : il
+    couvre les liens créés avant cette correction, et tout chemin de retrait qui l'oublierait.
+    Un lien vers un nœud disparu ne peut par construction jamais aboutir — le réconciliateur le
+    retentait toutes les 63 s indéfiniment, et ce bruit masquait les vraies pannes."""
+    from app.database import db_get_nodes, db_list_rdma_links, db_delete_rdma_link, db_add_alert
+    try:
+        vivants = {int(n["id"]) for n in db_get_nodes()}
+    except Exception:                                                      # noqa: BLE001
+        return 0
+    n = 0
+    for l in db_list_rdma_links():
+        for bout in ("dst_node_id", "src_node_id"):
+            try:
+                nid = int(l.get(bout))
+            except (TypeError, ValueError):
+                continue
+            if nid not in vivants:
+                try:
+                    db_delete_rdma_link(l["id"])
+                    n += 1
+                    log.warning("lien RDMA #%s (%s) purgé : son %s (nœud %s) n'existe plus",
+                                l["id"], l.get("src_flow"), bout, nid)
+                except Exception as _e:                                    # noqa: BLE001
+                    log.warning("purge du lien RDMA #%s échouée : %s", l["id"], _e)
+                break
+    if n:
+        db_add_alert("%d lien(s) RDMA orphelin(s) purgé(s) : nœud de destination ou de source "
+                     "supprimé" % n, "info", kind="net")
+    return n
+
+
 def reconcilier_cables(force=False):
     """Crée le lien RDMA MANQUANT de tout câble inter-nœud. Retourne la liste des flux traités.
 
