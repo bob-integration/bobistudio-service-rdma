@@ -355,14 +355,26 @@ def _source_flow_def(node, flow):
 _RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
-# Champs que la cible REPRODUIT réellement dans le flux de destination. `slice_height` en est
-# EXCLU à dessein : c'est une extension (patch mxl-planar-slices) que la cible ne recopie pas, si
-# bien qu'un flux source tranché donne toujours un réplica sans ce champ. Comparer la définition
-# entière rendait donc la divergence PERMANENTE et faisait supprimer le réplica à chaque passe de
-# réconciliation — réplication détruite en boucle. (Régression introduite puis corrigée le même
-# jour : le symptôme, un consommateur à 0 fps, est exactement celui qu'on cherchait à réparer.)
+# Champs que la cible REPRODUIT réellement dans le flux de destination, et sur lesquels une
+# divergence rend le réplica PÉRIMÉ (il faut alors le supprimer pour que la cible le recrée juste).
+#
+# ★ `slice_height` A ÉTÉ RÉINTÉGRÉ le 2026-08-09. Il en était exclu au motif que « la cible ne
+# recopie pas ce champ, si bien qu'un flux source tranché donne toujours un réplica sans lui » —
+# ce qui aurait rendu la divergence PERMANENTE et détruit le réplica à chaque passe. **Ce motif est
+# faux aujourd'hui** : mesuré sur le parc, les quatre flux vidéo tranchés du moteur portent
+# `slice_height = 36` À LA FOIS sur la source et sur le réplica. La cible le reproduit.
+#
+# L'exclusion était devenue dangereuse, et précisément sur le champ qui compte : le commentaire de
+# `_pousser_flow_def` avertit que « l'apparition ou la disparition de `slice_height` quand on
+# bascule le mode tranche » laisse le réplica sur l'ancienne définition et la réplication ne
+# délivre PLUS RIEN — « lien running, endpoints appairés, aucune erreur, zéro trame chez les
+# consommateurs, invisible pendant des heures ». Le garde-fou censé attraper ce cas était donc
+# AVEUGLE À CE CAS. Basculer le mode tranche d'un producteur aurait coupé ses consommateurs.
+#
+# Vérifié avant réintégration (dry-run sur les 29 liens du parc) : 0 divergence sur `slice_height`,
+# 0 sur un champ structurant — donc aucune boucle de destruction rallumée.
 _FLOW_DEF_STRUCT = ("media_type", "interlace_mode", "frame_width", "frame_height",
-                    "grain_rate", "components")
+                    "grain_rate", "components", "slice_height")
 
 
 def _flow_def_diverge(src, dst):
