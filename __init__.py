@@ -1951,18 +1951,12 @@ def _cablage_flotte():
         if not t or not nid:
             continue
         hn = p.get("hostname") or c.get("hostname") or ""
+        # SOURCE UNIQUE (cf. plugins.ports_topologie) : la création de liens et la purge doivent
+        # répondre EXACTEMENT la même chose à « qui consomme ce flux ». Elles ne le faisaient pas —
+        # cette passe voyait les `state_field` (via le hook), la purge non — et une sortie 2110 en
+        # a fait les frais. Diverger est désormais impossible : il n'y a plus qu'une fonction.
         try:
-            hook = _plugins.get_hook(t, "topology_ports")
-            if hook:
-                ports = hook(hn, p, {})
-            elif _plugins.is_plugin(t):
-                w = _plugins.derive_wiring(t, hn, p)
-                ports = {"produces": [{"shm": x.get("shm"), "kind": x.get("essence") or "video"}
-                                      for x in w["produces"]],
-                         "consumes": [{"shm": x.get("shm"), "kind": x.get("essence") or "video"}
-                                      for x in w["consumes"]]}
-            else:
-                continue
+            ports = _plugins.ports_topologie(t, hn, p)
         except Exception:
             continue                       # un plugin qui échoue ne doit pas geler la passe
         for x in (ports.get("produces") or []):
@@ -2140,6 +2134,96 @@ def purger_liens_orphelins():
         db_add_alert("%d lien(s) RDMA orphelin(s) purgé(s) : nœud de destination ou de source "
                      "supprimé" % n, "info", kind="net")
     return n
+
+
+# Un lien cesse d'être utile bien avant qu'on ose le supprimer : le consommateur peut être en cours
+# de redéploiement, une restauration de projet peut vider puis réécrire des paramètres. On exige donc
+# que l'absence de consommateur DURE. 120 s couvre largement un redéploiement, et un lien inutile de
+# deux minutes de plus ne coûte rien face à une suppression à tort, qui coupe une image à l'antenne.
+SANS_CONSO_GRACE_S = 120.0
+_sans_conso_depuis = {}          # link_id → monotonic du premier constat « plus personne ne lit »
+
+
+def _consomme_sur_noeud(shm, node_id):
+    """Le flux `shm` est-il lu par un conteneur du nœud `node_id` ? (source unique : le câblage dérivé)
+
+    ⚠ UN PROXY DE PYRAMIDE N'EST JAMAIS DANS LE CÂBLAGE DÉCLARÉ. `<base>__p<N>` est répliqué parce
+    qu'un consommateur du nœud lit `<base>` : c'est `deploy._proxy_flux_lisible` / le chemin proxy
+    qui le DEMANDE, pas une arête de la page Câbles. Juger un proxy sur le câblage seul le déclare
+    donc orphelin à tort — et le supprimer ferait retomber le mur sur la source pleine, soit ~4,8×
+    plus de données sur le lien RDMA (1920×1080 au lieu de 832×482), sans que rien ne le signale.
+    On rattache donc le proxy au sort de sa base.
+    """
+    from app.routes.cabling import _flow_consumers_on_node      # tardif : évite un cycle d'import
+    if _flow_consumers_on_node(shm, node_id) > 0:
+        return True
+    base = (shm or "").rsplit("__p", 1)[0]
+    return bool(base and base != shm and _flow_consumers_on_node(base, node_id) > 0)
+
+
+def purger_liens_sans_consommateur(dry_run=False):
+    """Supprime les liens AUTO dont plus aucun conteneur du nœud destination ne lit le flux.
+
+    Pendant de `purger_liens_orphelins` (qui, lui, traite les liens dont un NŒUD a disparu). Le
+    teardown événementiel existe — `release_cable_link`, appelé au décâblage par
+    `cabling._maybe_release_rdma` — mais il ne couvre QUE ce chemin : un consommateur DÉTRUIT,
+    déplacé sur un autre nœud, ou reconfiguré hors de la page Câbles laisse ses liens derrière lui,
+    définitivement. Il n'existait aucun rattrapage, et un événement manqué l'était pour toujours.
+
+    Constaté le 2026-08-07 : **86 liens pour un besoin réel d'environ 21** (un multiviewer, 4
+    sources × 5 niveaux de pyramide, plus un bloc audio de VU-mètres). 56 visaient r620-1 — qui
+    n'hébergeait AUCUN conteneur — et r620-2, où seule une passerelle WebRTC tourne, laquelle ne lit
+    aucun flux MXL. Quinze d'entre eux répliquaient réellement des données, et 28 retentaient en
+    boucle. C'est le pendant exact de `node_driver.refresh()` : un mécanisme correct, mais qui ne
+    couvre qu'un chemin sur trois.
+
+    `dry_run=True` : ne supprime rien, renvoie seulement la liste — un ramasse-miettes se regarde
+    avant de se lâcher sur un tissu en production.
+    """
+    from app.database import db_list_rdma_links, db_add_alert
+    maintenant = time.monotonic()
+    vus, morts = set(), []
+    for l in db_list_rdma_links():
+        if not l.get("auto_cable"):
+            continue                       # lien POSÉ À LA MAIN : il ne s'auto-supprime jamais
+        lid, shm, nid = l.get("id"), l.get("src_flow"), l.get("dst_node_id")
+        try:
+            if _consomme_sur_noeud(shm, int(nid)):
+                _sans_conso_depuis.pop(lid, None)
+                continue
+        except Exception as e:                                             # noqa: BLE001
+            log.debug("purge sans consommateur : lien #%s illisible (%s)", lid, e)
+            continue
+        vus.add(lid)
+        t0 = _sans_conso_depuis.setdefault(lid, maintenant)
+        depuis = maintenant - t0
+        if depuis >= SANS_CONSO_GRACE_S:
+            morts.append({"id": lid, "flow": shm, "dst_node_id": nid,
+                          "kind": l.get("kind"), "status": l.get("status"),
+                          "depuis_s": int(depuis)})
+    for lid in [k for k in _sans_conso_depuis if k not in vus]:
+        _sans_conso_depuis.pop(lid, None)   # redevenu consommé entre-temps
+    if dry_run or not morts:
+        return morts
+    n = 0
+    for m in morts:
+        try:
+            arreter_replication(m["id"])
+            _sans_conso_depuis.pop(m["id"], None)
+            n += 1
+            log.warning("lien RDMA #%s (%s → nœud %s) purgé : plus aucun consommateur depuis %ds",
+                        m["id"], m["flow"], m["dst_node_id"], m["depuis_s"])
+        except Exception as e:                                             # noqa: BLE001
+            log.warning("purge du lien RDMA #%s échouée : %s", m["id"], e)
+    if n:
+        par_noeud = {}
+        for m in morts:
+            par_noeud[m["dst_node_id"]] = par_noeud.get(m["dst_node_id"], 0) + 1
+        db_add_alert("%d lien(s) RDMA supprimé(s) : plus aucun conteneur ne lisait le flux sur le "
+                     "nœud de destination (%s). Bande passante et retentatives rendues."
+                     % (n, ", ".join("nœud %s : %d" % kv for kv in sorted(par_noeud.items()))),
+                     "info", kind="net")
+    return morts
 
 
 def reconcilier_cables(force=False):
