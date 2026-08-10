@@ -948,6 +948,26 @@ def _etablir(link_id):
         tgt_argv = ["-d", CONTAINER_DOMAIN, "-f", "/dev/shm/" + flow_file,
                     "--node", tgt_addr, "--service", str(port), "--provider", prov,
                     "--target-info", "/dev/shm/" + tinfo_file]
+        # ★ LOT DE SYNCHRONISATION DU RÉPLICA (2026-08-11). C'est la CIBLE qui crée le flux
+        # répliqué, donc c'est elle qui fixe son `maxSyncBatchSizeHint` — et sans options elle
+        # prend le défaut du SDK (= totalSlices). Mesuré sur la chaîne réelle : la source (mur
+        # tranché) portait bien `Sync batch size: 2`, et la RÉPLIQUE que lit le TX 2110 portait
+        # 30. Le dernier maillon annulait donc tout le bénéfice du mode tranche.
+        # `--flow-options` est la seule entrée que `mxl-fabrics-demo` expose pour ça, et elle
+        # n'est utilisée QUE côté target (cf. son --help). Réglage vide = fichier non écrit,
+        # argument non passé, comportement historique octet-identique.
+        # ⚠ Une option de flux se fixe À LA CRÉATION : un réplica déjà existant garde son lot.
+        # Le faire changer exige de supprimer le réplica pour que la cible le recrée.
+        try:
+            from app import settings as _st_rdma
+            _sb = str(_st_rdma.get("mxl_sync_batch") or "").strip()
+            _n_sb = int(_sb) if _sb else 0
+        except (TypeError, ValueError, ImportError):
+            _n_sb = 0
+        if _n_sb > 0:
+            _opt_file = "mxlopts_%s.json" % link_id
+            _host_write(dst_node, _opt_file, json.dumps({"maxSyncBatchSizeHint": _n_sb}))
+            tgt_argv += ["--flow-options", "/dev/shm/" + _opt_file]
         dst_devs = _ib_device_files(dst_node)
         if not dst_devs:
             return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud destination")
