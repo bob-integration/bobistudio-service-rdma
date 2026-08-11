@@ -784,6 +784,11 @@ _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on l
 # ptime 125 µs ≈ 160 000. Large marge : on ne cherche pas à détecter une sous-cadence ici, seulement
 # à rejeter une valeur qui ne peut décrire aucune réalité physique.
 _DELTA_GRAINS_MAX = 1_000_000
+# Plafond DÉRIVÉ (cf. le contrôle de progression) : cadence observée × durée écoulée × facteur.
+# Le facteur absorbe la gigue de sonde et une source qui rattrape un retard ; le plancher évite
+# qu'une cadence quasi nulle rende le plafond inatteignable et fasse conclure à tort.
+_DELTA_GRAINS_FACTEUR = 4.0
+_DELTA_GRAINS_MIN = 10_000
 
 
 def _launch_etablir(link_id):
@@ -1312,7 +1317,24 @@ def verifier_liens():
                 # Un « delta » de plusieurs milliards ne décrit rien de réel — agir dessus, c'est
                 # ré-établir un lien sain sur la foi d'une lecture qu'on sait fausse. On repart
                 # d'un relevé neuf et on ne conclut pas ce tour-ci.
-                if _vu is not None and abs(_src_head - _vu[1]) > _DELTA_GRAINS_MAX:
+                # ★ PLAFOND DÉRIVÉ DE LA CADENCE DU FLUX (2026-08-11), et non un nombre fixe.
+                # Le plafond plat de 1 000 000 reposait sur « audio à ptime 125 µs ≈ 160 000 »,
+                # qui suppose qu'un grain audio est un PAQUET. Il n'en est pas un : sur le bus MXL
+                # un grain audio est un ÉCHANTILLON — 48 000/s, donc ~960 000 sur un intervalle de
+                # 20 s, à 4 % du plafond. Le moindre glissement du tick le dépassait, la base était
+                # réinitialisée, et AUCUN verdict n'était jamais rendu sur un lien audio.
+                # Constaté le 2026-08-11 : le lien audio #3021 annonçait `running` alors que sa
+                # réplique avait 5 132 711 436 grains de retard — 29,7 HEURES — pendant que le lien
+                # vidéo du même moteur, lui, était correctement passé en `error`.
+                # Le plafond suit donc la cadence RÉELLEMENT observée sur ce flux (déjà calculée
+                # ci-dessus), avec un facteur large : on ne cherche toujours pas à détecter une
+                # sous-cadence, seulement à rejeter ce qui ne peut décrire aucune réalité physique.
+                # Cadence pas encore connue (premier tour) → repli sur le plafond plat historique.
+                _cad = (_cadence.get(lid) or (None,))[0]
+                _ecoule = (now - _vu[0]) if _vu is not None else 0
+                _plafond = (max(_DELTA_GRAINS_MIN, int(_cad * _ecoule * _DELTA_GRAINS_FACTEUR))
+                            if (_cad and _ecoule > 0) else _DELTA_GRAINS_MAX)
+                if _vu is not None and abs(_src_head - _vu[1]) > _plafond:
                     log.warning("RDMA #%s : progression aberrante (%d grains) — base de comparaison "
                                 "réinitialisée, aucune conclusion tirée", lid, _src_head - _vu[1])
                     _progres[lid] = (now, _src_head, _dst_head)
