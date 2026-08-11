@@ -377,51 +377,6 @@ _FLOW_DEF_STRUCT = ("media_type", "interlace_mode", "frame_width", "frame_height
                     "grain_rate", "components", "slice_height")
 
 
-def _def_pour_replica(flow_json, link_id=None):
-    """Définition à POUSSER au target — la source, moins `slice_height` par défaut.
-
-    POURQUOI. Un flux publié EN TRANCHES coûte **10 images sur sa réplique**, alors qu'un flux
-    monolithique n'en coûte AUCUNE. Mesuré le 2026-08-11 à l'âge absolu du contenu, sur le MÊME
-    flux (`mire-lat__p2`) lu de chaque côté du lien, chacun contre sa propre horloge TAI :
-
-        dl360-1, où il est produit ...  2,5 images
-        dell-1, sa réplique RDMA ..... 12,3 images
-
-    Le producteur est irréprochable (même timecode que sa source au même index, écart d'index 0) :
-    le retard n'apparaît QUE sur la réplique. `mxl-fabrics-demo` n'expose aucun réglage côté
-    initiator (`--flow-options` n'agit que sur le target), donc le seul levier qu'on ait est la
-    définition qu'on lui donne à créer. Un réplica NON tranché est transféré par grains entiers —
-    le chemin dont on a mesuré qu'il ne coûte rien.
-
-    CE QU'ON PERD, ET POURQUOI C'EST ACCEPTABLE. Un consommateur du nœud distant ne peut plus
-    démarrer sur une bande. Aujourd'hui le seul concerné est le mur, qui exige de toute façon la
-    trame entière (« Le mur n'est PAS un consommateur progressif », multiview). Le sous-trame reste
-    intact LÀ OÙ IL PAYE : entre producteurs d'un même nœud. Réglage `rdma_replica_slice=1` pour
-    revenir au comportement précédent le jour où un consommateur distant saura en tirer parti.
-
-    ⚠ APPLIQUÉ AVANT le contrôle de divergence, et c'est indispensable. Ce contrôle compare la
-    définition SOURCE à celle du RÉPLICA sur `slice_height` : retirer le champ à la poussée sans le
-    retirer de la comparaison rendrait la divergence PERMANENTE et détruirait le réplica à chaque
-    passe. On transforme donc en amont, une fois, et tout l'aval (comparaison, push, format) voit
-    la même définition."""
-    try:
-        from app import settings as _st
-        if str(_st.get("rdma_replica_slice") or "").strip() in ("1", "true", "yes", "on"):
-            return flow_json
-    except Exception:                          # réglages illisibles → on applique le défaut
-        pass
-    try:
-        d = json.loads(flow_json)
-    except Exception:
-        return flow_json                       # définition illisible : ne rien tenter, pousser tel quel
-    if not isinstance(d, dict) or "slice_height" not in d:
-        return flow_json
-    d.pop("slice_height", None)
-    log.info("RDMA #%s : réplica créé SANS slice_height (source tranchée) — la réplication d'un "
-             "flux tranché coûte 10 images, cf. rdma_replica_slice", link_id)
-    return json.dumps(d)
-
-
 def _flow_def_diverge(src, dst):
     """Vrai si le réplica ne correspond plus à la source sur un champ STRUCTURANT."""
     if not isinstance(src, dict) or not isinstance(dst, dict):
@@ -965,7 +920,6 @@ def _etablir(link_id):
         # 1) flowDef poussé sur le nœud destination (lu par le target). On lit le flowDef RÉEL du
         # flux source (source de vérité : dims/grain exacts) ; repli sur la reconstruction sinon.
         flow_json = _source_flow_def(src_node, flow) or _build_flow_json(flow, kind)
-        flow_json = _def_pour_replica(flow_json, link_id)
 
         # ⚠ RÉPLICA PÉRIMÉ — à supprimer AVANT de démarrer le target. Le target ne crée le flux de
         # destination que s'il n'existe pas : sinon il RÉATTACHE l'existant et IGNORE la définition
