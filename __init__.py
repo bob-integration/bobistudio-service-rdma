@@ -843,6 +843,8 @@ _FMT_CHECK_INTERVAL_S = 15  # cadence max de la sonde de format d'un lien 'runni
 
 # Sonde de PROGRESSION du réplica (cf. le contrôle (a ter) dans verifier_liens).
 _progres = {}               # link_id -> (monotone, headIndex source, headIndex réplica) du dernier relevé
+_dst_absent = {}            # link_id -> monotone du 1er relevé « réplique ABSENTE alors que la source
+                            # produit ». Deux relevés consécutifs = panne confirmée (cf. verifier_liens).
 _cadence = {}               # link_id -> (grains/s observés sur la SOURCE, monotone du calcul)
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
@@ -1024,12 +1026,12 @@ def _etablir(link_id):
         # répliqué, donc c'est elle qui fixe son `maxSyncBatchSizeHint` — et sans options elle
         # prend le défaut du SDK (= totalSlices). Mesuré sur la chaîne réelle : la source (mur
         # tranché) portait bien `Sync batch size: 2`, et la RÉPLIQUE que lit le TX 2110 portait
-        # 30. Le dernier maillon annulait donc tout le bénéfice du mode tranche.
+        # 30. Le TX ne pouvait donc pas démarrer sur une bande : il attendait la trame entière,
+        # et trancher le mur ne lui rendait que 1,7 ms (16,3 → 14,6) au lieu de la trame pleine
+        # espérée. Tout le bénéfice du mode tranche se perdait sur ce dernier maillon.
         # `--flow-options` est la seule entrée que `mxl-fabrics-demo` expose pour ça, et elle
         # n'est utilisée QUE côté target (cf. son --help). Réglage vide = fichier non écrit,
         # argument non passé, comportement historique octet-identique.
-        # ⚠ Une option de flux se fixe À LA CRÉATION : un réplica déjà existant garde son lot.
-        # Le faire changer exige de supprimer le réplica pour que la cible le recrée.
         try:
             from app import settings as _st_rdma
             _sb = str(_st_rdma.get("mxl_sync_batch") or "").strip()
@@ -1461,9 +1463,42 @@ def verifier_liens():
             # depuis le relevé précédent, ce qui est déjà l'anomalie. 'waiting' et non 'error' :
             # rien n'est cassé, le lien attend simplement que sa source revienne — et la
             # réconciliation le ré-établira toute seule à ce moment-là.
-            if _src_head is None or _dst_head is None:
-                # Flux absent d'un côté, ou pas encore un seul grain commité : on ne conclut RIEN
-                # (l'établissement vient peut-être de se terminer) et on repart d'un relevé neuf.
+            if _src_head is not None and _dst_head is None:
+                # ★ RÉPLIQUE ABSENTE ALORS QUE LA SOURCE EST LÀ — panne, pas incertitude.
+                #
+                # L'ancien code rangeait ce cas avec « source illisible » et ne concluait rien. Or
+                # les deux situations n'ont rien à voir : une source illisible est une mesure
+                # impossible, une réplique absente pendant que la source produit est une
+                # réplication MORTE. Le lien restait donc 'running' indéfiniment, avec ses deux
+                # conteneurs bien vivants — et la réconciliation, qui compte tout lien existant
+                # comme acquis quel que soit son statut, ne le recréait jamais.
+                #
+                # Constaté en production le 2026-08-10, DEUX FOIS EN DIX MINUTES : redéployer le
+                # mur recrée son flux de sortie ; la réplique disparaît du nœud du moteur 2110, qui
+                # se retrouve sans source et émet son témoin de repli — les « trois carrés » à
+                # l'antenne. Rien dans la surveillance ne le signalait, et il fallait recâbler à la
+                # main pour rétablir l'image.
+                #
+                # Anti-thrash : on exige que l'absence PERSISTE d'un relevé à l'autre, pour ne pas
+                # réagir à la fenêtre pendant laquelle un établissement se termine.
+                if _dst_absent.get(lid):
+                    _dst_absent.pop(lid, None)
+                    _progres.pop(lid, None)
+                    db_update_rdma_link(lid, status="error",
+                                        notes="réplique absente du nœud destination alors que la "
+                                              "source produit — ré-établissement")
+                    db_add_alert(f"Lien RDMA #{lid} ({flow}) : le flux répliqué a DISPARU de "
+                                 f"{(_dst_node or {}).get('name') or '?'} alors que sa source "
+                                 f"produit toujours — les consommateurs de ce nœud n'ont plus "
+                                 f"d'image. Ré-établissement.", "error", kind="net")
+                    _launch_etablir(lid)
+                    continue
+                _dst_absent[lid] = now
+                _progres.pop(lid, None)
+            elif _src_head is None or _dst_head is None:
+                # Source illisible (ou pas encore un grain commité) : mesure impossible, on ne
+                # conclut rien et on repart d'un relevé neuf.
+                _dst_absent.pop(lid, None)
                 _progres.pop(lid, None)
             else:
                 # Cadence OBSERVÉE de la source, tant qu'on tient les deux relevés et leur écart
@@ -1473,6 +1508,7 @@ def verifier_liens():
                     _dt = now - _vu[0]
                     if _dt > 0:
                         _cadence[lid] = ((_src_head - _vu[1]) / _dt, now)
+                _dst_absent.pop(lid, None)      # réplique de nouveau lisible
                 _progres[lid] = (now, _src_head, _dst_head)
                 if (_vu is not None and _src_head == _vu[1]
                         and not _source_vivante(src_node, flow, l.get("kind"))):
