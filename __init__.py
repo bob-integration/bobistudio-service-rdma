@@ -408,6 +408,19 @@ def _flow_def_diverge(src, dst):
     return any(src.get(k) != dst.get(k) for k in _FLOW_DEF_STRUCT)
 
 
+def _sync_batch_voulu():
+    """Lot de synchronisation VOULU pour les réplicas, en tranches (0 = défaut du SDK).
+
+    Réglage `mxl_sync_batch`. Vide/illisible → 0 : on ne pose alors aucune option et la réplique
+    prend le défaut du SDK (= `totalSlices`, soit « attendre la trame entière »)."""
+    try:
+        from app import settings as _st
+        v = str(_st.get("mxl_sync_batch") or "").strip()
+        return max(0, int(v)) if v else 0
+    except (TypeError, ValueError, ImportError):
+        return 0
+
+
 def _target_info_desync(link_id, src_node, dst_node):
     """Vrai si l'initiator utilise un target-info qui n'est plus celui publié par le target.
 
@@ -430,18 +443,27 @@ def _target_info_desync(link_id, src_node, dst_node):
 
 
 def _replica_flow_def(node, uuid):
-    """flowDef du flux RÉPLIQUÉ sur le nœud destination (dict), ou None s'il n'existe pas."""
+    """flowDef du flux RÉPLIQUÉ sur le nœud destination : `(present, flow_def)`.
+
+    ⚠ `present` vaut **None quand la question n'a pas pu être posée** (agent injoignable, rc non
+    nul) — à ne pas confondre avec False, « le flux n'est pas là ». La distinction n'existait pas
+    et ne coûtait rien tant que la valeur ne servait qu'à décider d'une purge (ne rien faire sur
+    un doute est le bon repli). Elle compte dès qu'on en TIRE un témoin : conclure « absent » d'une
+    sonde en échec ferait inscrire un lot de synchro que la cible n'a jamais posé, c'est-à-dire
+    remplacer un angle mort par un chiffre faux — strictement pire."""
     if not uuid:
-        return None
+        return False, None
     rc, out, _ = node_driver.host_exec(
         node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null || true" % uuid, timeout=10)
+    if rc != 0:
+        return None, None
     txt = (out or "").strip()
-    if rc != 0 or not txt:
-        return None
+    if not txt:
+        return False, None
     try:
-        return json.loads(txt)
+        return True, json.loads(txt)
     except Exception:
-        return None
+        return True, None
 
 
 # « Pas encore de grain » côté headIndex (flow.h : UINT64_MAX), même valeur que bobimxl.
@@ -1001,14 +1023,47 @@ def _etablir(link_id):
         # On aligne donc sur ce que fait déjà le Writer local (bobimxl : rmtree du dossier quand un
         # champ structurant diffère) : si la définition du réplica diverge de celle de la source, on
         # le supprime pour que le target le recrée juste.
+        # ⚠ …ET LE MÊME PIÈGE SUR LE LOT DE SYNCHRO. `--flow-options` (plus bas) n'est lu QU'À LA
+        # CRÉATION du flux : sur une réplique réattachée, il ne fait rien. Une réplique née avec le
+        # défaut du SDK garde donc « attendre la trame entière » pour toujours — le réglage dit 2,
+        # le terrain fait 30, le lien est « running », aucun compteur ne bouge, et on repaie une
+        # trame de latence en silence. Audit du 2026-08-12 : 37 des 41 cibles en service
+        # journalisaient « Reusing existing flow », donc 37 réglages qui ne s'appliquaient pas —
+        # sans conséquence ce jour-là (toutes les répliques étaient nées après le correctif), mais
+        # rien ne l'aurait dit si ça n'avait pas été le cas.
+        #
+        # `sync_batch` (colonne du lien) porte ce que la cible a RÉELLEMENT posé quand elle a créé
+        # la réplique. On le confronte au voulu, et une divergence se traite comme une définition
+        # divergente : on supprime la réplique pour que la cible la recrée. NULL = inconnu (lien
+        # antérieur au suivi) : on ne purge PAS sur une valeur qu'on n'a pas — couper la
+        # réplication du parc sur une supposition coûterait plus que le défaut qu'on cherche.
+        _n_sb = _sync_batch_voulu()
+        _creera_replique = False
         try:
             _uuid = flow if _RE_UUID.match(flow or "") else None
             _src_def = json.loads(flow_json)
-            _dst_def = _replica_flow_def(dst_node, _src_def.get("id") or _uuid)
-            if _dst_def is not None and _flow_def_diverge(_src_def, _dst_def):
-                _drop_replica_flow(dst_node, _src_def.get("id") or _uuid)
-                log.info("RDMA #%s : réplica %s PÉRIMÉ sur %s (définition divergente) — supprimé "
-                         "pour recréation", link_id, flow, dst_node.get("name") or dst_node.get("host"))
+            _flow_uuid = _src_def.get("id") or _uuid
+            _presente, _dst_def = _replica_flow_def(dst_node, _flow_uuid)
+            _motif = None
+            if _presente:
+                if _dst_def is not None and _flow_def_diverge(_src_def, _dst_def):
+                    _motif = "définition divergente"
+                else:
+                    _pose = (db_get_rdma_link(link_id) or {}).get("sync_batch")
+                    if _pose is None:
+                        log.info("RDMA #%s : lot de synchro de la réplique %s INCONNU (créée avant "
+                                 "le suivi) — laissé tel quel, voulu %s", link_id, flow, _n_sb)
+                    elif int(_pose) != _n_sb:
+                        _motif = "lot de synchro %s ≠ %s voulu" % (_pose, _n_sb)
+            if _motif:
+                _drop_replica_flow(dst_node, _flow_uuid)
+                _presente = False
+                log.info("RDMA #%s : réplica %s PÉRIMÉ sur %s (%s) — supprimé pour recréation",
+                         link_id, flow, dst_node.get("name") or dst_node.get("host"), _motif)
+            # La cible ne CRÉE le flux que s'il est absent — c'est le seul cas où `--flow-options`
+            # agit, donc le seul où l'on saura ce qui a été posé. `_presente is None` (sonde en
+            # échec) n'est PAS « absent » : on ne conclut rien et la colonne reste à ce qu'elle est.
+            _creera_replique = (_presente is False)
         except Exception as e:                 # jamais bloquant : au pire on retombe sur l'ancien
             log.warning("RDMA #%s : contrôle du réplica impossible (%s)", link_id, e)
 
@@ -1032,12 +1087,8 @@ def _etablir(link_id):
         # `--flow-options` est la seule entrée que `mxl-fabrics-demo` expose pour ça, et elle
         # n'est utilisée QUE côté target (cf. son --help). Réglage vide = fichier non écrit,
         # argument non passé, comportement historique octet-identique.
-        try:
-            from app import settings as _st_rdma
-            _sb = str(_st_rdma.get("mxl_sync_batch") or "").strip()
-            _n_sb = int(_sb) if _sb else 0
-        except (TypeError, ValueError, ImportError):
-            _n_sb = 0
+        # (`_n_sb` a été lu plus haut : c'est la même valeur qui sert au contrôle du réplica
+        # périmé et à l'option posée ici — les lire deux fois laisserait les deux diverger.)
         if _n_sb > 0:
             _opt_file = "mxlopts_%s.json" % link_id
             _host_write(dst_node, _opt_file, json.dumps({"maxSyncBatchSizeHint": _n_sb}))
@@ -1111,6 +1162,12 @@ def _etablir(link_id):
 
         db_update_rdma_link(link_id, status="running", notes="",
                             flow_format=(json.dumps(flow_fmt) if flow_fmt else None))
+        # Lot de synchro EFFECTIF : on ne l'inscrit que si la cible a créé la réplique, parce que
+        # c'est le seul cas où l'option a été lue. Sur une réplique réattachée on ne sait pas, et
+        # écrire le voulu ferait de la colonne un doublon du réglage — donc un témoin qui confirme
+        # toujours, c'est-à-dire pas un témoin.
+        if _creera_replique:
+            db_update_rdma_link(link_id, sync_batch=_n_sb)
         # ── SOURCE TRANCHÉE RÉPLIQUÉE : 12 IMAGES DE RETARD, EN SILENCE ─────────────────────────
         # Reproduit proprement le 2026-08-11, une seule variable, lien inchangé (âge absolu du
         # contenu, lu sur le nœud de la réplique) :
