@@ -278,6 +278,30 @@ def _ini_name(link_id):
     return f"rdma-ini-{int(link_id)}"
 
 
+# Noms de conteneurs qu'on a essayé de détruire SANS Y ARRIVER (processus bloqué en état D dans la
+# pile RDMA du noyau, cf. `_etablir`). Sert à n'alerter QU'UNE FOIS par nom : la réconciliation
+# repasse toutes les minutes, et ce défaut-là ne se résout qu'au redémarrage du nœud.
+_noms_bloques = set()
+
+
+def _conteneur_present(node, nom):
+    """Un conteneur de ce nom existe-t-il sur le nœud (quel que soit son état) ?
+
+    Docker refuse de créer un nom déjà pris, même par un conteneur ARRÊTÉ — et on ne peut pas se
+    fier au succès annoncé d'un `destroy` : une destruction peut rendre « en cours » et ne jamais
+    aboutir. Seule la présence effective fait foi."""
+    if not (node and nom):
+        return False
+    try:
+        rc, out, _ = node_driver.host_exec(
+            node, "docker ps -a --format '{{.Names}}' 2>/dev/null || true", timeout=15)
+    except Exception:                                                       # noqa: BLE001
+        return False        # nœud injoignable : on ne bloque pas l'établissement là-dessus
+    if rc != 0:
+        return False
+    return nom in {l.strip() for l in (out or "").splitlines()}
+
+
 def _alloc_port():
     """Premier port libre de la plage (parmi les liens existants)."""
     used = {int(l["service_port"]) for l in db_list_rdma_links() if l.get("service_port")}
@@ -465,6 +489,49 @@ def _flow_fraicheur(node, uuid):
     # lastWriteTime nul (jamais écrit, ou writer audio) → l'âge vaut « depuis l'epoch » : aberrant,
     # on ne conclut RIEN plutôt que de déclarer morte une source qu'on ne sait pas mesurer.
     return None if age < 0 or age > 10 ** 9 else float(age)
+
+
+def _flows_fraicheur(node, uuids):
+    """Comme `_flow_fraicheur`, mais pour PLUSIEURS flux en UN SEUL aller-retour → {uuid: âge_ms}.
+
+    Sert à la surveillance périodique de tous les flux consommés d'un nœud : un appel distant par
+    flux (30 à 40 par nœud) coûterait plus cher que la mesure elle-même. Mêmes règles que la
+    version unitaire — offset 208 de `mxlFlowRuntimeInfo`, horloge TAI (CLOCK_TAI = 11) lue dans
+    le MÊME appel, âge aberrant (lastWriteTime nul, writer audio) écarté plutôt que conclu.
+
+    On ne lit que les 216 premiers octets de `data` : l'en-tête suffit, et un flux 1080p pèse des
+    mégaoctets qu'il serait absurde de traverser pour huit octets."""
+    if not (node and uuids):
+        return {}
+    prog = ("import sys,struct,ctypes\n"
+            "class T(ctypes.Structure): _fields_=[('s',ctypes.c_long),('ns',ctypes.c_long)]\n"
+            "t=T(); ctypes.CDLL('libc.so.6').clock_gettime(11, ctypes.byref(t))\n"
+            "n=t.s*10**9+t.ns\n"
+            "for u in sys.argv[1:]:\n"
+            "    try:\n"
+            "        b=open('/dev/shm/mxl/'+u+'.mxl-flow/data','rb').read(216)\n"
+            "        print(u,(n-struct.unpack_from('<Q',b,208)[0])//10**6)\n"
+            "    except Exception: pass\n")
+    cmd = "python3 -c %s %s 2>/dev/null || true" % (
+        shlex.quote(prog), " ".join(shlex.quote(u) for u in uuids))
+    try:
+        rc, out, _ = node_driver.host_exec(node, cmd, timeout=20)
+    except Exception:
+        return {}
+    if rc != 0:
+        return {}
+    ages = {}
+    for ligne in (out or "").splitlines():
+        p = ligne.split()
+        if len(p) != 2:
+            continue
+        try:
+            age = int(p[1])
+        except ValueError:
+            continue
+        if 0 <= age <= 10 ** 9:
+            ages[p[0]] = float(age)
+    return ages
 
 
 def _source_vivante(src_node, flow, kind=None):
@@ -976,6 +1043,35 @@ def _etablir(link_id):
         dst_devs = _ib_device_files(dst_node)
         if not dst_devs:
             return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud destination")
+        # ★ RESTE D'UNE TENTATIVE PRÉCÉDENTE (2026-08-12). Si l'établissement échoue APRÈS la
+        # création de la cible — target-info non produit, initiateur en échec — le conteneur reste
+        # sur le nœud. Toute retentative bute alors sur `Conflict. The container name … is already
+        # in use`, ET CE POUR TOUJOURS : le lien reste 'error', la cible tourne à vide, l'initiateur
+        # n'existe pas, rien ne transporte. Constaté sur le lien #3800 (nœud 42) — 7 heures de
+        # retentatives toutes les 60 s, pendant que trois conteneurs lisaient la réplique périmée.
+        # On repart donc d'un nom LIBRE, systématiquement : détruire un conteneur qu'on s'apprête
+        # à recréer à l'identique n'a aucun coût, et c'est la seule façon de sortir de la boucle.
+        node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+        # …et si le nom N'EST TOUJOURS PAS LIBRE, c'est que le conteneur est INDESTRUCTIBLE.
+        # Vu sur r620-1 le 2026-08-12 : `mxl-fabrics-demo` en état **D (disk sleep)**, bloqué dans
+        # `cm_destroy_id [ib_cm] ← _destroy_id [rdma_cm] ← ucma_close ← do_exit` — le processus est
+        # DÉJÀ en train de mourir et reste coincé dans la fermeture de connexion du gestionnaire
+        # RDMA du noyau. Un état D ne se tue pas : ni `docker rm -f`, ni SIGKILL. Le nom est pris
+        # jusqu'au REDÉMARRAGE du nœud (piste firmware bnxt, cf. r620-1).
+        # Retenter toutes les 60 s pendant des heures ne sert alors à RIEN et noie le journal :
+        # on échoue explicitement, avec le seul message qui mène à l'action.
+        if _conteneur_present(dst_node, _tgt_name(link_id)):
+            _cle = (dst_node.get("id"), _tgt_name(link_id))
+            if _cle not in _noms_bloques:
+                _noms_bloques.add(_cle)
+                db_add_alert(
+                    "Nœud %s : le conteneur %s ne peut pas être détruit (processus bloqué dans la "
+                    "fermeture RDMA du noyau, état D). Son nom reste pris et le lien ne pourra pas "
+                    "se rétablir avant un REDÉMARRAGE du nœud."
+                    % (dst_node.get("name") or dst_node.get("id"), _tgt_name(link_id)),
+                    "error", node_id=dst_node.get("id"), kind="net")
+            return _fail("conteneur %s indestructible (processus bloqué en état D dans la pile "
+                         "RDMA) — redémarrage du nœud nécessaire" % _tgt_name(link_id))
         ok, r = node_driver.run_container(dst_node, _fabrics_spec(_tgt_name(link_id),
                                                                   _image_for_node(dst_node), dst_node, tgt_argv, dst_devs))
         if not ok:
@@ -1004,6 +1100,7 @@ def _etablir(link_id):
         if not src_devs:
             node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
             return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud source")
+        node_driver.container_action(src_node, _ini_name(link_id), "destroy")   # cf. côté cible
         ok, r = node_driver.run_container(src_node, _fabrics_spec(_ini_name(link_id),
                                                                   _image_for_node(src_node), src_node, ini_argv, src_devs))
         if not ok:
@@ -1046,8 +1143,51 @@ def _etablir(link_id):
         _fail(str(e))
 
 
+def _replique_supprimable(link):
+    """La réplique de `link` sur son nœud destination peut-elle être supprimée sans risque ?
+
+    Deux cas où la réponse est NON, et où un `rm -rf` détruirait un flux VIVANT :
+      • un AUTRE lien réplique le même flux vers le même nœud (doublon transitoire) ;
+      • un conteneur du nœud destination PRODUIT un flux de ce nom. L'uuid étant dérivé du NOM
+        (uuid5, cf. flow_id), une réplique et un producteur local homonymes partagent le même
+        objet : on supprimerait la production locale."""
+    flow, nid = link.get("src_flow"), link.get("dst_node_id")
+    if not flow or nid is None:
+        return False
+    for autre in db_list_rdma_links():
+        if autre["id"] != link["id"] and autre.get("src_flow") == flow \
+                and autre.get("dst_node_id") == nid:
+            return False
+    try:
+        import json as _json
+        from app.database import db_get_containers
+        from app import plugins as _pl
+        for c in db_get_containers():
+            if c.get("node_id") != nid:
+                continue
+            dc = _json.loads(c.get("deploy_config") or "{}")
+            if not dc.get("type"):
+                continue
+            ports = _pl.ports_topologie(dc["type"], c.get("hostname") or "", dc.get("params") or {})
+            for prod in ports.get("produces") or []:
+                if (prod.get("shm") or "").strip() == flow:
+                    return False
+    except Exception as e:                                                  # noqa: BLE001
+        log.debug("réplique supprimable ? indéterminable pour %s (%s) — on s'abstient", flow, e)
+        return False        # dans le doute, on ne supprime RIEN
+    return True
+
+
 def arreter_replication(link_id):
-    """Détruit les deux conteneurs, nettoie les fichiers hôte et supprime le lien."""
+    """Détruit les deux conteneurs, nettoie les fichiers hôte et supprime le lien.
+
+    ★ SUPPRIME AUSSI LA RÉPLIQUE (2026-08-12). Détruire le conteneur target laissait le flux MXL
+    répliqué en place — et un flux MXL SURVIT à la mort de son producteur. Ses lecteurs continuaient
+    donc de le lire : tête collée à la grille TAI, cadence nominale, anneau périmé rejoué en boucle,
+    aucune erreur. C'est ce qui a mis une sortie 2110 de production 20 images en retard pendant des
+    heures, sans qu'un seul compteur bronche. Cf. `verifier_fraicheur_flux`, qui est la ceinture
+    (elle couvre aussi le producteur local mort) ; ceci en est les bretelles : plus de carcasse du
+    tout, et un lecteur qui échoue BRUYAMMENT plutôt que de manger du périmé."""
     link = db_get_rdma_link(link_id)
     if not link:
         return False
@@ -1055,6 +1195,12 @@ def arreter_replication(link_id):
     dst_node = db_get_node(link["dst_node_id"])
     if dst_node:
         node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
+        if _replique_supprimable(link):
+            try:
+                _drop_replica_flow(dst_node, _bobimxl().flow_id(link["src_flow"]))
+            except Exception as e:                                          # noqa: BLE001
+                log.warning("RDMA #%s : réplique %s non supprimée (%s)", link_id,
+                            link.get("src_flow"), e)
         _host_rm(dst_node, f"rdma-{link_id}.flow.json", f"rdma-{link_id}.tinfo")
     if src_node:
         node_driver.container_action(src_node, _ini_name(link_id), "destroy")
@@ -2241,6 +2387,203 @@ def _consomme_sur_noeud(shm, node_id):
         return True
     base = (shm or "").rsplit("__p", 1)[0]
     return bool(base and base != shm and _flow_consumers_on_node(base, node_id) > 0)
+
+
+# ── FRAÎCHEUR DES FLUX CONSOMMÉS (2026-08-12) ────────────────────────────────────────────────
+# Intervalle entre deux passes, et nombre de relevés PÉRIMÉS CONSÉCUTIFS avant d'alerter. Deux
+# relevés espacés de 30 s valent 60 s de silence du producteur : très au-delà de toute pause
+# légitime, et à l'abri de la fenêtre pendant laquelle un flux se recrée.
+_FRAICHEUR_CHECK_S = 30.0
+_FRAICHEUR_CONSECUTIFS = 2
+_fraicheur_ts = [0.0]
+_fraicheur_stale = {}        # (node_id, shm) → nombre de relevés périmés consécutifs
+_fraicheur_alerte = {}       # (node_id, shm) → alerte déjà émise (pour n'alerter qu'aux TRANSITIONS)
+
+
+def verifier_fraicheur_flux(dry_run=False):
+    """Alerte sur les flux qu'un conteneur LIT alors que plus personne ne les ÉCRIT.
+
+    ★ LE DÉFAUT QUE ÇA COUVRE (mesuré le 2026-08-12, cf. le journal de session). Un flux MXL dont
+    le producteur a disparu — réplique dont le lien RDMA a été purgé, script de plugin mort,
+    conteneur tué — **continue de servir ses lecteurs**, et rien ne le distingue d'un flux sain :
+
+      • `head_index()` est dérivé de l'HORLOGE : sur un flux que plus personne n'écrit, il colle à
+        la grille TAI à 0,0 trame près et avance à 50 Hz ;
+      • `get_slice()` rend de vrais pixels — l'anneau des ~12 dernières images, rejoué en boucle,
+        donc une image qui BOUGE ;
+      • le consommateur (un TX 2110, par exemple) émet donc à cadence nominale, `repeats` figés,
+        sans une erreur. Un testeur a vu 20 images de retard à l'antenne pendant des heures.
+
+    Le seul témoin qui tranche est `lastWriteTime` (cf. `_flow_fraicheur`). Les contrôles existants
+    de `verifier_liens` ne pouvaient pas voir ce cas : ils itèrent sur les liens DB, et ici le lien
+    avait justement été SUPPRIMÉ — la carcasse restait sans surveillance.
+
+    Portée VOLONTAIREMENT plus large que RDMA : la même cécité vaut pour un producteur local mort
+    (relevé le même jour : `cc2-banc_cc`, sans lien RDMA, figé depuis deux heures).
+
+    ⚠ Vidéo seulement — les writers audio ne bumpent pas `lastWriteTime`, la mesure n'y veut rien
+    dire (`_flow_fraicheur`). Un flux ABSENT n'est pas notre affaire non plus : c'est un problème
+    de câblage ou de réplication, déjà traité ailleurs, et le lecteur groupé l'omet simplement."""
+    now = time.monotonic()
+    if not dry_run:
+        if now - _fraicheur_ts[0] < _FRAICHEUR_CHECK_S:
+            return []
+        _fraicheur_ts[0] = now
+
+    from app.database import db_get_containers, db_get_node
+    from app import plugins as _pl
+    import json as _json
+
+    # (1) Qui lit quoi, par nœud. On passe par `ports_topologie` — source UNIQUE du « qui consomme »,
+    # partagée avec la purge : deux réponses divergentes à cette question ont déjà coûté cher.
+    par_noeud = {}
+    for c in db_get_containers():
+        nid = c.get("node_id")
+        if nid is None:
+            continue
+        # ★ LECTEURS EN PAUSE : on ne compte QUE les conteneurs dont le script tourne.
+        #
+        # Un conteneur garde son câblage déclaré même quand son script est arrêté — c'est le cas
+        # NORMAL du monitoring, que le reaper coupe après 10 min sans battement et relance à la
+        # réouverture (cf. app/monitor.py). Alerter parce que l'entrée d'un moniteur en pause a
+        # cessé d'être écrite, c'est crier pour une image que PERSONNE ne regarde.
+        # `status` porte le pseudo-statut `script_stopped` posé par la boucle de métriques quand
+        # l'agent répond `running:false` : c'est le seul état qui distingue « en pause » de « lit ».
+        # Un flux dont TOUS les lecteurs sont en pause sort donc du périmètre ; il suffit d'UN
+        # lecteur actif pour qu'il y rentre.
+        if (c.get("status") or "") != "running":
+            continue
+        try:
+            dc = _json.loads(c.get("deploy_config") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not dc.get("type"):
+            continue
+        try:
+            ports = _pl.ports_topologie(dc["type"], c.get("hostname") or "", dc.get("params") or {})
+        except Exception:                                                   # noqa: BLE001
+            continue
+        for cons in ports.get("consumes") or []:
+            shm = (cons.get("shm") or "").strip()
+            if not shm or "_audio" in shm or "_anc" in shm:
+                continue
+            par_noeud.setdefault(nid, {}).setdefault(shm, []).append(c.get("hostname") or str(c.get("vmid")))
+
+    perimes = []
+    for nid, flux in par_noeud.items():
+        node = db_get_node(nid)
+        if not node:
+            continue
+        uuids = {}
+        for shm in flux:
+            try:
+                uuids[_bobimxl().flow_id(shm)] = shm
+            except Exception:                                               # noqa: BLE001
+                continue
+        ages = _flows_fraicheur(node, list(uuids))
+        for uid, age in ages.items():
+            shm = uuids.get(uid)
+            if not shm:
+                continue
+            cle = (nid, shm)
+            if age < _SOURCE_STALE_MS:
+                # Redevenu frais : on désarme, et on signale la RÉSOLUTION si on avait alerté.
+                _fraicheur_stale.pop(cle, None)
+                if _fraicheur_alerte.pop(cle, None) and not dry_run:
+                    db_add_alert("Flux « %s » de nouveau alimenté sur %s"
+                                 % (shm, node.get("name") or nid), "info", node_id=nid, kind="net")
+                continue
+            n = _fraicheur_stale.get(cle, 0) + 1
+            _fraicheur_stale[cle] = n
+            if n < _FRAICHEUR_CONSECUTIFS:
+                continue
+            perimes.append({"node_id": nid, "shm": shm, "age_ms": age,
+                            "lecteurs": flux.get(shm) or []})
+            if dry_run or _fraicheur_alerte.get(cle):
+                continue
+            _fraicheur_alerte[cle] = True
+            lect = ", ".join(flux.get(shm) or []) or "?"
+            log.warning("flux périmé lu sur le nœud %s : %s, aucune écriture depuis %.0f s "
+                        "(lecteurs : %s)", nid, shm, age / 1000.0, lect)
+            db_add_alert("Flux « %s » LU mais plus alimenté sur %s : aucune écriture depuis %.0f s. "
+                         "Ses lecteurs (%s) consomment une image périmée — cadence et index restent "
+                         "nominaux, rien d'autre ne le signale."
+                         % (shm, node.get("name") or nid, age / 1000.0, lect),
+                         "error", node_id=nid, kind="net")
+    # Les clés dont le flux n'est plus consommé (ou plus lisible) ne doivent pas rester armées.
+    vivantes = {(nid, shm) for nid, flux in par_noeud.items() for shm in flux}
+    for cle in [k for k in _fraicheur_stale if k not in vivantes]:
+        _fraicheur_stale.pop(cle, None)
+    for cle in [k for k in _fraicheur_alerte if k not in vivantes]:
+        _fraicheur_alerte.pop(cle, None)
+    return perimes
+
+
+_ORPHELINS_MAX_PAR_PASSE = 25
+
+
+def ramasser_conteneurs_orphelins(dry_run=True, inclure_actifs=True, nodes=None):
+    """Détruit les conteneurs `rdma-ini-*` / `rdma-tgt-*` dont le LIEN n'existe plus en base.
+
+    ★ LA DETTE QUI A PRODUIT LA PANNE. Rien ne ramassait un conteneur de réplication dont le lien
+    avait disparu (relevé de longue date, cf. le journal de session du 2026-08-09). Conséquences
+    mesurées le 2026-08-12 sur le parc : **251 orphelins**, dont douze ENCORE EN MARCHE — deux
+    initiateurs (nœud 42) et neuf cibles (nœud 43) debout depuis quatre à cinq jours.
+
+    Deux dégâts distincts :
+      • un orphelin ACTIF tient son port RDMA. L'allocateur ne regardant que la base, il réattribue
+        ce port à un lien neuf, dont le target échoue en `rdma_bind_addr: Address already in use`.
+        ⚠ Un binding RDMA-CM n'apparaît PAS dans `ss` — c'est le RDMA CM, pas la pile TCP ; le
+        squatteur se cherche avec `rdma resource show cm_id`.
+      • un orphelin ARRÊTÉ ne tient rien, mais son NOM reste pris : si son identifiant est
+        réattribué, toute création échoue en `Conflict … name is already in use`. C'est exactement
+        ce qui a bloqué le lien #3800 pendant 7 heures (désormais aussi couvert côté `_etablir`,
+        qui repart d'un nom libre).
+
+    `dry_run=True` PAR DÉFAUT : cette fonction détruit des conteneurs sur des nœuds de production,
+    l'appelant doit le vouloir explicitement. Plafond par passe — une centaine de destructions d'un
+    coup sature l'agent du nœud et rien ne presse."""
+    from app.database import db_get_nodes
+    ids = {str(l["id"]) for l in db_list_rdma_links()}
+    vus = []
+    for node in (nodes if nodes is not None else db_get_nodes()):
+        try:
+            rc, out, _ = node_driver.host_exec(
+                node, "docker ps -a --format '{{.Names}}|{{.State}}' 2>/dev/null || true", timeout=20)
+        except Exception as e:                                              # noqa: BLE001
+            log.debug("ramassage orphelins : nœud %s injoignable (%s)", node.get("id"), e)
+            continue
+        if rc != 0:
+            continue
+        for ligne in (out or "").splitlines():
+            nom, _, etat = ligne.strip().partition("|")
+            m = re.match(r"^rdma-(?:ini|tgt)-(\d+)$", nom)
+            if not m or m.group(1) in ids:
+                continue
+            actif = etat.strip().lower() == "running"
+            if actif and not inclure_actifs:
+                continue
+            vus.append({"node_id": node.get("id"), "node": node.get("name"),
+                        "nom": nom, "actif": actif})
+    if dry_run:
+        return vus
+    n = 0
+    for o in vus[:_ORPHELINS_MAX_PAR_PASSE]:
+        node = db_get_node(o["node_id"])
+        if not node:
+            continue
+        try:
+            node_driver.container_action(node, o["nom"], "destroy")
+            n += 1
+        except Exception as e:                                              # noqa: BLE001
+            log.warning("ramassage orphelins : %s sur %s non détruit (%s)", o["nom"], o["node"], e)
+    if n:
+        actifs = sum(1 for o in vus[:_ORPHELINS_MAX_PAR_PASSE] if o["actif"])
+        log.warning("ramassage RDMA : %d conteneur(s) orphelin(s) détruit(s) (%d actifs), "
+                    "%d restant(s)", n, actifs, max(0, len(vus) - n))
+        db_add_alert("%d conteneur(s) de réplication orphelin(s) détruit(s) — leur lien n'existait "
+                     "plus. %d tenaient encore un port RDMA." % (n, actifs), "info", kind="net")
+    return vus
 
 
 def purger_liens_sans_consommateur(dry_run=False):
