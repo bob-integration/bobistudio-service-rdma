@@ -5,7 +5,7 @@
 
 """Service RDMA — réplication de flux MXL inter-nœuds via **mxl-fabrics** (libfabric / RoCEv2).
 
-Le bus MXL est local à un nœud (`/dev/shm/mxl`). La béta MXL v1.1.0-beta-1 ajoute `mxl-fabrics`,
+Le bus MXL est local à un nœud (`/dev/shm/mxl`). MXL v1.1 (on build `v1.1.0-rc1`) ajoute `mxl-fabrics`,
 un framework de réplication de flux inter-hôtes au-dessus de libfabric (providers tcp / verbs=RoCEv2
 / efa), livré sous forme de l'outil `mxl-fabrics-demo`. Réplication d'UN flux, directionnelle :
 
