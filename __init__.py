@@ -871,6 +871,13 @@ _cadence = {}               # link_id -> (grains/s observés sur la SOURCE, mono
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
 _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
+_generation = {}            # link_id -> monotone du 1er relevé « têtes source/réplique divergentes »
+# Écart ABSOLU entre la tête de la source et celle de la réplique au-delà duquel elles ne décrivent
+# plus le même flux. Les index de grain MXL sont NORMATIVEMENT dérivés du temps (grille TAI) : deux
+# vues du MÊME flux, sur deux nœuds à l'heure, coïncident à 1-2 grains près. Un écart de plusieurs
+# centaines ne signe pas un retard réseau, il signe DEUX GÉNÉRATIONS différentes. 250 grains = 5 s
+# à 50 fps : très au-delà de tout retard légitime, très en deçà des milliers observés en panne.
+_GENERATION_ECART_MAX = 250
 # Avancement maximal CRÉDIBLE entre deux relevés (~20 s). Vidéo 50 fps ≈ 1 000 grains ; audio à
 # ptime 125 µs ≈ 160 000. Large marge : on ne cherche pas à détecter une sous-cadence ici, seulement
 # à rejeter une valeur qui ne peut décrire aucune réalité physique.
@@ -961,9 +968,30 @@ def _fmt_label(f):
             f" {f.get('bit_depth')}b {f.get('chroma') or ''}").strip()
 
 
+_etablir_locks = {}                      # link_id -> Lock (un établissement à la fois par lien)
+_etablir_locks_garde = threading.Lock()
+
+
 def _etablir(link_id):
     """Orchestration effective (thread) : flowDef → target → target-info → initiator.
-    REJOUABLE : purge d'abord toute tentative précédente (auto-heal, changement de format)."""
+    REJOUABLE : purge d'abord toute tentative précédente (auto-heal, changement de format).
+
+    ⚠ SÉRIALISÉ PAR LIEN. Deux établissements simultanés du même lien se disputent le NOM des
+    conteneurs (`rdma-tgt-<id>` / `rdma-ini-<id>`) : le premier crée, le second échoue sur
+    « container name already in use » et laisse le lien en erreur alors que l'établissement
+    concurrent, lui, réussissait. Vécu le 2026-08-14 en appelant `_etablir()` à la main sur un
+    lien que `demarrer_replication()` venait déjà de lancer en thread — mais la course existe
+    aussi entre la réconciliation périodique et un ré-établissement déclenché par un événement.
+    Le verrou rend le second appel inoffensif (il attend, constate l'état à jour, et ressort)."""
+    with _etablir_locks_garde:
+        _v = _etablir_locks.get(link_id)
+        if _v is None:
+            _v = _etablir_locks[link_id] = threading.Lock()
+    with _v:
+        return _etablir_verrouille(link_id)
+
+
+def _etablir_verrouille(link_id):
     link = db_get_rdma_link(link_id)
     if not link:
         return
@@ -1567,6 +1595,43 @@ def verifier_liens():
                         _cadence[lid] = ((_src_head - _vu[1]) / _dt, now)
                 _dst_absent.pop(lid, None)      # réplique de nouveau lisible
                 _progres[lid] = (now, _src_head, _dst_head)
+                # ★ RÉPLIQUE D'UNE AUTRE GÉNÉRATION (2026-08-14) — le trou que tous les contrôles
+                # ci-dessus laissaient passer.
+                #
+                # Recréer un flux (redéploiement du producteur, recréation du moteur) le fait
+                # repartir sur un ANNEAU NEUF. La réplique, elle, reste accrochée à l'ancien — dont
+                # l'écrivain tourne encore. Sa tête AVANCE donc normalement, et le contrôle de
+                # blocage ci-dessous (« la source avance, le réplica non ») conclut « ça
+                # transporte » : le lien reste 'running' pendant que ses consommateurs affichent
+                # une image vieille de plusieurs minutes.
+                #
+                # Vécu TROIS FOIS le 2026-08-14 sur la même chaîne : réplique du flux RX à 304 s
+                # de retard, réplique du mur à 72 s, TX1 diffusant une image figée — le lien se
+                # déclarant sain à chaque fois. Il fallait refaire le lien à la main.
+                #
+                # Le critère est ABSOLU, et c'est ce qui le rend possible : comparer les deux têtes
+                # ENTRE ELLES, pas chacune à son passé. Les index MXL étant dérivés du temps, deux
+                # vues du même flux coïncident — sauf si elles ne parlent pas du même flux.
+                # Anti-thrash : on exige que l'écart PERSISTE d'un relevé à l'autre (20 s), pour ne
+                # pas réagir à la fenêtre pendant laquelle un établissement se termine.
+                _ecart = abs(int(_src_head) - int(_dst_head))
+                if _ecart > _GENERATION_ECART_MAX:
+                    if _generation.get(lid):
+                        _generation.pop(lid, None)
+                        _progres.pop(lid, None)
+                        _stall_episode.pop(lid, None)
+                        db_add_alert(f"Lien RDMA #{lid} ({flow}) : la réplique appartient à une "
+                                     f"AUTRE génération du flux ({_ecart} grains d'écart avec la "
+                                     f"source) — ses consommateurs voient une image périmée. "
+                                     f"Ré-établissement.", "error", kind="net")
+                        db_update_rdma_link(lid, status="pending",
+                                            notes=f"réplique d'une autre génération ({_ecart} "
+                                                  f"grains d'écart) : ré-établissement…")
+                        _launch_etablir(lid)
+                        continue
+                    _generation[lid] = now
+                else:
+                    _generation.pop(lid, None)
                 if (_vu is not None and _src_head == _vu[1]
                         and not _source_vivante(src_node, flow, l.get("kind"))):
                     _progres.pop(lid, None)
