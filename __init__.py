@@ -1010,6 +1010,21 @@ def _etablir_verrouille(link_id):
     ini_addr, tgt_addr = _addrs_for_link(link)
     flow_file, tinfo_file = f"rdma-{link_id}.flow.json", f"rdma-{link_id}.tinfo"
 
+    # ── NŒUD ÉTEINT : on n'essaie pas, et on n'alerte pas en boucle ──────────────────────────
+    # Un nœud `down` ne répondra ni à l'écriture du flow.json ni au `docker run`. Retenter toutes
+    # les minutes ne le réveillera pas ; en revanche chaque tentative écrivait une alerte `error`.
+    # Mesuré le 2026-08-15 : 920 alertes en 24 h pour le seul lien vers `r620-1`, éteint depuis
+    # trois jours — soit un quart du fil d'alertes, dans lequel une VRAIE panne devenait invisible.
+    # L'état correct est `waiting` (« rien n'est cassé, on attend le retour »), pas `error`, et le
+    # motif n'est écrit qu'à la TRANSITION : la réconciliation ré-établira d'elle-même au retour.
+    for _r, _n in (("source", src_node), ("destination", dst_node)):
+        if _n and str(_n.get("status") or "").lower() == "down":
+            _motif = "nœud %s %s éteint — en attente de son retour" % (_r, _n.get("name") or _n.get("id"))
+            if (link.get("notes") or "") != _motif:
+                log.info("RDMA #%s : %s", link_id, _motif)
+            db_update_rdma_link(link_id, status="waiting", notes=_motif)
+            return
+
     def _fail(msg):
         db_update_rdma_link(link_id, status="error", notes=msg)
         db_add_alert(f"Lien RDMA #{link_id} ({flow} → {dst_node.get('name') or dst_node.get('host')}) : {msg}", "error", kind="net")
@@ -1447,6 +1462,15 @@ def verifier_liens():
             if now - _reconcile_ts.get(lid, 0.0) < backoff:
                 continue
             _reconcile_ts[lid] = now                       # throttle sonde ET tentative
+            # NŒUD ÉTEINT : ne rien tenter, et surtout ne rien ANNONCER. La garde existe aussi
+            # dans `_etablir` (ceinture), mais la placer là seulement ne suffisait pas : la
+            # décision de ré-établir — et son alerte « source disponible » — est prise ICI. Le
+            # bruit changeait juste de niveau, d'`error` à `info`, à ~1800 lignes par jour pour
+            # un nœud arrêté depuis trois jours (mesuré le 2026-08-15). Le lien repartira au
+            # retour du nœud : ce tour de réconciliation le reverra `up` et enchaînera.
+            _dst_n = db_get_node(l.get("dst_node_id"))
+            if any(str((n or {}).get("status") or "").lower() == "down" for n in (src_node, _dst_n)):
+                continue
             _source_la = _source_vivante(src_node, flow, l.get("kind"))
             if _stall_episode.get(lid, 0) > _STALL_MAX_REETABLIR:
                 # Blocage AVÉRÉ (cf. contrôle (a ter)) : la source produit, le réplica ne bouge pas,
