@@ -872,12 +872,21 @@ _stall_episode = {}         # link_id -> nb de ré-établissements déjà tenté
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
 _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
 _generation = {}            # link_id -> monotone du 1er relevé « têtes source/réplique divergentes »
-# Écart ABSOLU entre la tête de la source et celle de la réplique au-delà duquel elles ne décrivent
-# plus le même flux. Les index de grain MXL sont NORMATIVEMENT dérivés du temps (grille TAI) : deux
-# vues du MÊME flux, sur deux nœuds à l'heure, coïncident à 1-2 grains près. Un écart de plusieurs
-# centaines ne signe pas un retard réseau, il signe DEUX GÉNÉRATIONS différentes. 250 grains = 5 s
-# à 50 fps : très au-delà de tout retard légitime, très en deçà des milliers observés en panne.
-_GENERATION_ECART_MAX = 250
+# Écart entre la tête de la source et celle de la réplique au-delà duquel elles ne décrivent plus le
+# même flux. Les index de grain MXL sont NORMATIVEMENT dérivés du temps (grille TAI) : deux vues du
+# MÊME flux, sur deux nœuds à l'heure, coïncident à quelques grains près. Un écart massif ne signe
+# pas un retard réseau, il signe DEUX GÉNÉRATIONS différentes.
+#
+# ⚠ LE SEUIL SE COMPTE EN SECONDES, PAS EN GRAINS — un grain n'est pas une unité de temps commune.
+# Le plafond plat de 250 grains a été posé en pensant vidéo (5 s à 50 fps) et il était CATASTROPHIQUE
+# en audio, où un grain MXL est un ÉCHANTILLON : 250 échantillons = 5 MILLISECONDES à 48 kHz. Tout
+# retard légitime le dépassait → faux positif permanent → recréation des deux conteneurs de
+# réplication toutes les 40 s. Mesuré le 2026-08-15 : 2 617 ré-établissements en une nuit, dont
+# ~2 600 sur les seuls liens audio, pendant que les liens vidéo n'en comptaient que 11 (réels).
+# C'est la MÊME erreur que le plafond `_DELTA_GRAINS_MAX` corrigé le 2026-08-11, dix lignes plus
+# bas, et pour la même raison. On dérive donc le seuil de la cadence RÉELLEMENT observée du flux.
+_GENERATION_ECART_S = 5.0        # secondes de divergence tolérées entre les deux têtes
+_GENERATION_ECART_MIN = 250      # plancher (cadence pas encore connue → hypothèse vidéo 50 fps)
 # Avancement maximal CRÉDIBLE entre deux relevés (~20 s). Vidéo 50 fps ≈ 1 000 grains ; audio à
 # ptime 125 µs ≈ 160 000. Large marge : on ne cherche pas à détecter une sous-cadence ici, seulement
 # à rejeter une valeur qui ne peut décrire aucune réalité physique.
@@ -1614,8 +1623,14 @@ def verifier_liens():
                 # vues du même flux coïncident — sauf si elles ne parlent pas du même flux.
                 # Anti-thrash : on exige que l'écart PERSISTE d'un relevé à l'autre (20 s), pour ne
                 # pas réagir à la fenêtre pendant laquelle un établissement se termine.
+                # Seuil DÉRIVÉ DE LA CADENCE observée du flux (grains/s), jamais un nombre fixe :
+                # 50/s en vidéo → 250 grains ; 48 000/s en audio → 240 000. Cadence pas encore
+                # connue (premier tour) → plancher vidéo.
+                _cad_gen = (_cadence.get(lid) or (None,))[0]
+                _seuil_gen = max(_GENERATION_ECART_MIN,
+                                 int(_cad_gen * _GENERATION_ECART_S) if _cad_gen else 0)
                 _ecart = abs(int(_src_head) - int(_dst_head))
-                if _ecart > _GENERATION_ECART_MAX:
+                if _ecart > _seuil_gen:
                     if _generation.get(lid):
                         _generation.pop(lid, None)
                         _progres.pop(lid, None)
