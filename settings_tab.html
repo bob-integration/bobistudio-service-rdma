@@ -4,30 +4,26 @@
 <div id="set-tab-rdma" class="set-tab-content" style="display:none">
 
     <!-- ─── Réglages ──────────────────────────────────────────────────────── -->
-    <h2>Réplication RDMA (mxl-fabrics)</h2>
+    <h2>{{ _('service.rdma.replication_rdma_mxl_fabrics') }}</h2>
     <div class="form">
-        <div class="meta" style="margin-bottom:var(--space-3)">
-            Réplique un flux MXL d'un nœud vers un autre par RDMA (libfabric), sans aller-retour
-            ST 2110. Le provider <em>verbs</em> (RoCEv2) exige une interface de rôle <em>rdma</em>
-            câblée et adressée sur les deux nœuds (Réglages → Réseau).
-        </div>
+        <div class="meta" style="margin-bottom:var(--space-3)">{{ _('service.rdma.replique_un_flux_mxl_d_un_nud_vers_un_au')|safe }}</div>
         <label class="toggle-inline">
             <input type="checkbox" class="ios-toggle" id="rdma_enabled"
                    onchange="rdmaSaveSetting('rdma_enabled', this.checked)">
-            <span>Activer la réplication RDMA</span>
+            <span>{{ _('service.rdma.activer_la_replication_rdma') }}</span>
         </label>
         <div style="display:flex;gap:var(--space-4);margin-top:var(--space-3);flex-wrap:wrap">
             <div>
-                <label class="meta">Port de service de base</label><br>
+                <label class="meta">{{ _('service.rdma.port_de_service_de_base') }}</label><br>
                 <input type="number" id="rdma_port_base" min="1" max="65535" style="width:120px"
                        onchange="rdmaSaveSetting('rdma_port_base', parseInt(this.value)||12000)">
             </div>
             <div>
-                <label class="meta">Provider par défaut</label><br>
+                <label class="meta">{{ _('service.rdma.provider_par_defaut') }}</label><br>
                 <select id="rdma_default_provider"
                         onchange="rdmaSaveSetting('rdma_default_provider', this.value)">
                     <option value="verbs">verbs (RoCEv2 / InfiniBand)</option>
-                    <option value="tcp">tcp (repli logiciel)</option>
+                    <option value="tcp">{{ _('service.rdma.tcp_repli_logiciel') }}</option>
                     <option value="efa">efa (AWS)</option>
                 </select>
             </div>
@@ -43,7 +39,7 @@
 
     <!-- ─── Liens ─────────────────────────────────────────────────────────── -->
     <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap">
-        <h2 style="margin:0">Liens actifs</h2>
+        <h2 style="margin:0">{{ _('service.rdma.liens_actifs') }}</h2>
         <input type="search" class="mxl-table-search" id="rdma_links_q"
                placeholder="{{ _('js.table.filter_ph') }}"
                oninput="MXLTable.filtrer('rdma-links-set', this.value)">
@@ -89,25 +85,25 @@
     </div>
 
     <!-- ─── Nouveau lien ──────────────────────────────────────────────────── -->
-    <h2>Nouveau lien</h2>
+    <h2>{{ _('service.rdma.nouveau_lien') }}</h2>
     <div class="form">
         <div style="display:flex;gap:var(--space-3);flex-wrap:wrap;align-items:flex-end">
             <div>
-                <label class="meta">Conteneur source</label><br>
+                <label class="meta">{{ _('service.rdma.conteneur_source') }}</label><br>
                 <select id="rdma_new_src" onchange="rdmaFillFlows()" style="min-width:220px">
                     <option value="">—</option>
                 </select>
             </div>
             <div>
-                <label class="meta">Flux MXL (shm)</label><br>
+                <label class="meta">{{ _('service.rdma.flux_mxl_shm') }}</label><br>
                 <input type="text" id="rdma_new_flow" list="rdma_flow_list" placeholder="ex. node5_0" style="width:200px">
                 <datalist id="rdma_flow_list"></datalist>
             </div>
             <div>
-                <label class="meta">Nœud destination</label><br>
+                <label class="meta">{{ _('service.rdma.nud_destination') }}</label><br>
                 <select id="rdma_new_dst" style="min-width:180px"><option value="">—</option></select>
             </div>
-            <button class="btn btn-blue" onclick="rdmaCreate()">+ Créer le lien</button>
+            <button class="btn btn-blue" onclick="rdmaCreate()">{{ _('service.rdma.creer_le_lien') }}</button>
         </div>
     </div>
 </div>
@@ -252,7 +248,7 @@ async function rdmaSaveSetting(key, val) {
     try {
         await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                       body: JSON.stringify({[key]: val})});
-        if (typeof mxlToast === 'function') mxlToast('Réglage enregistré', 'success');
+        if (typeof mxlToast === 'function') mxlToast(_rdmaT('service.rdma.js.setting_saved'), 'success');
     } catch (e) { console.warn('RDMA save setting:', e); }
 }
 
@@ -336,11 +332,11 @@ function _rdmaRenderLinks(links) {
     links = vus;
     const COLOR = {running: 'var(--status-running-fg)', error: 'var(--status-error-fg)',
                    waiting: 'var(--status-warning-fg)', pending: 'var(--text-muted)'};
-    const LABEL = {waiting: 'En attente de la source', error: 'Erreur', pending: 'Établissement…'};
+    const LABEL = {waiting: 'En attente de la source', error: 'Erreur', pending: _rdmaT('service.rdma.js.establishing')};
     tbody.innerHTML = links.map(l => {
         const live = l.live || {};
         const stTxt = l.status === 'running'
-            ? (live.up ? 'En cours' : `Dégradé (target=${live.target||'?'}, initiator=${live.initiator||'?'})`)
+            ? (live.up ? 'En cours' : _rdmaT('service.rdma.js.degraded').replace('{t}', live.target||'?').replace('{i}', live.initiator||'?'))
             : (LABEL[l.status] || l.status || '—') + (l.notes ? ' — ' + escapeHtml(l.notes) : '');
         return `<tr style="border-bottom:1px solid var(--border)">
             <td style="padding:var(--space-1) var(--space-2)">${l.id}</td>
@@ -403,37 +399,37 @@ async function rdmaCreate() {
     const dst_node_id = parseInt(document.getElementById('rdma_new_dst').value);
     const src_flow = (document.getElementById('rdma_new_flow').value || '').trim();
     if (!src_vmid || !dst_node_id || !src_flow) {
-        if (typeof mxlToast === 'function') mxlToast('Conteneur source, flux et nœud destination requis', 'error');
+        if (typeof mxlToast === 'function') mxlToast(_rdmaT('service.rdma.js.need_fields'), 'error');
         return;
     }
     const r = await fetch('/api/rdma/links', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                               body: JSON.stringify({src_vmid, dst_node_id, src_flow})});
     const j = await r.json().catch(() => ({}));
-    if (r.ok && j.ok) { if (typeof mxlToast === 'function') mxlToast('Lien RDMA créé', 'success'); rafraichirRdma(); }
-    else if (typeof mxlToast === 'function') mxlToast(j.error || 'Échec de création', 'error');
+    if (r.ok && j.ok) { if (typeof mxlToast === 'function') mxlToast(_rdmaT('service.rdma.js.link_created'), 'success'); rafraichirRdma(); }
+    else if (typeof mxlToast === 'function') mxlToast(j.error || _rdmaT('service.rdma.js.create_failed'), 'error');
 }
 
 function rdmaMonitor(flow) {
     if (window.MXLMonitor && typeof window.MXLMonitor.send === 'function') {
         window.MXLMonitor.send(flow, 'RDMA: ' + flow);
-        if (typeof mxlToast === 'function') mxlToast('Moniteur pointé sur ' + flow + ' (doit être sur le nœud destination)', 'info');
+        if (typeof mxlToast === 'function') mxlToast(_rdmaT('service.rdma.js.monitor_on') + flow + _rdmaT('service.rdma.js.must_be_dest'), 'info');
     } else if (typeof mxlToast === 'function') {
         mxlToast('Moniteur indisponible', 'error');
     }
 }
 
 async function rdmaDelete(id, cascade) {
-    if (!cascade && !confirm('Supprimer le lien RDMA #' + id + ' ?')) return;
+    if (!cascade && !confirm(_rdmaT('service.rdma.del_confirm').replace('{id}', id))) return;
     const r = await fetch('/api/rdma/links/' + id + (cascade ? '?cascade=1' : ''), {method: 'DELETE'});
-    if (r.ok) { if (typeof mxlToast === 'function') mxlToast('Lien supprimé', 'success'); rafraichirRdma(); return; }
+    if (r.ok) { if (typeof mxlToast === 'function') mxlToast(_rdmaT('service.rdma.js.link_deleted'), 'success'); rafraichirRdma(); return; }
     let j = {}; try { j = await r.json(); } catch (e) {}
     if (r.status === 409 && j.in_use) {
-        if (confirm((j.error || 'Ce lien alimente des câbles.') +
-                    '\n\nLes décâbler ET supprimer le lien ? Ces câbles cesseront de recevoir des données.')) {
+        if (confirm((j.error || _rdmaT('service.rdma.js.feeds_cables')) +
+                    _rdmaT('service.rdma.js.unwire_confirm'))) {
             return rdmaDelete(id, true);   // 2e temps : cascade (décâble puis supprime)
         }
         return;
     }
-    if (typeof mxlToast === 'function') mxlToast(j.error || 'Échec de suppression', 'error');
+    if (typeof mxlToast === 'function') mxlToast(j.error || _rdmaT('service.rdma.js.delete_failed'), 'error');
 }
 </script>

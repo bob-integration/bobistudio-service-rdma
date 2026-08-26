@@ -2155,6 +2155,18 @@ def stats_for_node(node_id):
     return _stats.get(node_id) or {"devices": [], "ts": None}
 
 
+def _t(cle, **kw):
+    """Traduction d'un message de DIAGNOSTIC rendu tel quel dans l'interface. Ces messages sont
+    calculés À CHAQUE REQUÊTE (contrairement aux alertes, qui sont écrites une fois en base) :
+    on peut donc les rendre dans la langue du LECTEUR. Jamais d'exception — un défaut d'i18n ne
+    doit pas empêcher un diagnostic RDMA de s'afficher."""
+    try:
+        from app.i18n import t
+        return t(cle, **kw)
+    except Exception:
+        return cle
+
+
 def readiness_for_node(node_id):
     """« Ce nœud est-il prêt pour le RDMA ? » : interface de rôle 'rdma' avec IP + au moins un
     device IB à l'état ACTIVE. Marche sans lien actif.
@@ -2164,7 +2176,7 @@ def readiness_for_node(node_id):
     ifs = _rdma_ifaces(node_id)
     addr = ifs[0]["addr"] if ifs else None
     if not addr:
-        reasons.append("aucune interface de rôle 'rdma' avec IP")
+        reasons.append(_t("service.rdma.ready.no_iface"))
     # Piège du multi-port : deux interfaces sur le MÊME sous-réseau. Tout a l'air sain (deux ports
     # ACTIVE, deux IP) mais l'ARP répond par n'importe lequel et le second port ne transporte rien.
     # Le signaler ICI, où l'exploitant regarde, plutôt que de le laisser se manifester en mur de débit.
@@ -2174,8 +2186,8 @@ def readiness_for_node(node_id):
             vus.setdefault(i["subnet"], []).append(i["ifname"] or i["addr"])
     for sub, noms in vus.items():
         if len(noms) > 1:
-            warnings.append(f"{' et '.join(noms)} partagent le sous-réseau {sub} : "
-                            f"un seul port transportera (donner un sous-réseau distinct à chacun)")
+            warnings.append(_t("service.rdma.ready.shared_subnet",
+                                 noms=" et ".join(noms), sub=sub))
     devs = (_stats.get(node_id) or {}).get("devices") or []
     # Recouvrement de préfixe entre ports : une adresse RÉELLEMENT portée par un port (pas seulement
     # celle déclarée en base) capte le sous-réseau d'un AUTRE port. Invisible depuis la base — seule
@@ -2200,16 +2212,14 @@ def readiness_for_node(node_id):
                     if plen < int(autre["subnet"].split("/")[1]):
                         continue                  # moins spécifique : perd le lookup, inoffensif
                     if _subnet_key("%s/%d" % (autre["addr"], plen)) == k:
-                        warnings.append(
-                            f"{i['ifname']} porte {cidr}, aussi spécifique que le sous-réseau "
-                            f"{autre['subnet']} de {autre['ifname']} et le recouvrant : le trafic "
-                            f"destiné à {autre['ifname']} peut sortir par {i['ifname']} "
-                            f"(retirer cette adresse)")
+                        warnings.append(_t("service.rdma.ready.prefix_overlap",
+                                           ifname=i["ifname"], cidr=cidr,
+                                           sub_autre=autre["subnet"], autre=autre["ifname"]))
     active = [d for d in devs if str(d.get("state", "")).upper() == "ACTIVE"]
     if not devs:
-        reasons.append("aucun device RDMA détecté")
+        reasons.append(_t("service.rdma.ready.no_device"))
     elif not active:
-        reasons.append("device RDMA présent mais lien non ACTIVE")
+        reasons.append(_t("service.rdma.ready.link_down"))
     return {"ready": bool(addr and active), "reasons": reasons, "warnings": warnings,
             "addr": addr, "addrs": ifs, "devices": devs}
 
