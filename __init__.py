@@ -70,6 +70,32 @@ def _enabled():
     return bool(_settings.get("rdma_enabled"))
 
 
+def status_dict():
+    """État de la réplication inter-nœuds.
+
+    ⚠ ON NE PUBLIE PAS DE `running`, ET C'EST VOULU. « Aucun lien monté » n'est
+    pas une panne : c'est une chaîne qui n'a rien à répliquer. En faire un voyant
+    rouge apprend à ignorer le rouge. Le nombre de liens et ceux qui tiennent sont
+    des chiffres d'ACTIVITÉ — utiles dans l'onglet, jamais en alarme."""
+    try:
+        from app.database import get_db
+        # ⚠ ON NE FERME PAS CETTE CONNEXION. `get_db()` rend une connexion
+        # THREAD-LOCALE, réutilisée par tout ce que ce thread fera ensuite : la
+        # fermer poisonne le thread entier, et le prochain `db_get_setting` lève
+        # « Cannot operate on a closed database ». Vu en écrivant cette fonction,
+        # dès le premier appel. Le reste du code ne ferme jamais non plus.
+        db = get_db()
+        n_tot = db.execute("SELECT COUNT(*) FROM rdma_links").fetchone()[0]
+        # ⚠ La colonne s'appelle `status`, pas `state`, et sa valeur d'établi est
+        # « running ». Deviner le nom aurait donné une requête qui lève, donc un
+        # `running: None` permanent — une panne silencieuse en remplaçant une autre.
+        n_up = db.execute(
+            "SELECT COUNT(*) FROM rdma_links WHERE status = 'running'").fetchone()[0]
+    except Exception as e:
+        return {"running": None, "last_error": repr(e)}
+    return {"enabled": bool(_enabled()), "liens": n_tot, "liens_up": n_up}
+
+
 def _port_base():
     try:
         return int(_settings.get("rdma_port_base") or _PORT_BASE_DEFAULT)
