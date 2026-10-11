@@ -1,5 +1,6 @@
 {
  "service.rdma.activer_la_replication_rdma": "Activer la réplication RDMA",
+ "service.rdma.cm_wedged_refuse": "lien refusé : le gestionnaire RDMA du noyau de {node} est bloqué (cm_destroy_id) ; redémarrer ce nœud",
  "service.rdma.conteneur_source": "Conteneur source",
  "service.rdma.creer_le_lien": "+ Créer le lien",
  "service.rdma.del_confirm": "Supprimer le lien RDMA #{id} ?",
@@ -21,6 +22,7 @@
  "service.rdma.nud_destination": "Nœud destination",
  "service.rdma.port_de_service_de_base": "Port de service de base",
  "service.rdma.provider_par_defaut": "Provider par défaut",
+ "service.rdma.ready.cm_wedged": "RDMA-CM du noyau bloqué (cm_destroy_id sans fin) : aucune connexion ne s'établira — redémarrer le nœud",
  "service.rdma.ready.link_down": "device RDMA présent mais lien non ACTIVE",
  "service.rdma.ready.no_device": "aucun device RDMA détecté",
  "service.rdma.ready.no_iface": "aucune interface de rôle « rdma » avec IP",

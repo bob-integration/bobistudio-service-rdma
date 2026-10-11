@@ -800,6 +800,12 @@ def demarrer_replication(src_vmid, src_flow, dst_node_id, kind=None, provider=No
         return (False, "RDMA requiert l'agent-nœud sur la source ET la destination")
     if not (_image_for_node(src_node) and _image_for_node(dst_node)):
         return (False, "image runtime (mxl-fabrics-demo) absente sur un des nœuds")
+    # ib_cm bloqué sur l'une des extrémités : le lien serait « établi » (conteneurs up) sans jamais
+    # connecter, puis recréé à chaque contrôle de fraîcheur — ce qui entretient le blocage.
+    for _nid in (src_node_id, dst_node_id):
+        if (_stats.get(int(_nid)) or {}).get("cm_wedged"):
+            _nd = db_get_node(_nid) or {}
+            return (False, _t("service.rdma.cm_wedged_refuse", node=_nd.get("name") or _nid))
     kind = kind or _infer_kind(src_flow)
     src_addr = dst_addr = None
     if provider == "verbs":
@@ -2084,6 +2090,34 @@ def _maybe_alert_errors(node, total_err):
                      f"transport (congestion / câblage ?)", "warning", node_id=node.get("id"), kind="net")
 
 
+# Gestionnaire de connexions RDMA (ib_cm) du noyau BLOQUÉ : un cm_id dont la destruction n'aboutit
+# jamais fait écrire `cm_destroy_id_wait_timeout … state 10 -> 0, refcnt=1` toutes les 10 s, à
+# jamais. Constaté le 2026-10-11 sur r620-1 (pile bnxt_re) : cible en écoute, initiateur en
+# CONNECT, aucune connexion acceptée — alors que le même chemin vers r620-2 (redémarré) tient 50
+# grains/s. Le lien « tourne » (conteneurs up) mais ne transporte rien, et le contrôle de fraîcheur
+# le détruit/recrée toutes les minutes, ce qui REPRODUIT la fermeture qui bloque. Seul un
+# redémarrage du nœud (sysrq, cf. mémoire rdma-cm-teardown-hangs-d-state-r620) en sort.
+_CMWEDGE_PROBE = (
+    "up=$(cut -d. -f1 /proc/uptime 2>/dev/null); "
+    "last=$(dmesg 2>/dev/null | grep cm_destroy_id_wait_timeout | tail -1 | sed 's/^\\[ *\\([0-9]*\\)\\..*/\\1/'); "
+    "echo \"CMWEDGE|$last|$up\"")
+_CMWEDGE_RECENT_S = 300
+
+
+def _cm_wedged(out):
+    """True si la dernière alerte `cm_destroy_id_wait_timeout` du noyau date de moins de
+    `_CMWEDGE_RECENT_S` secondes (une alerte ANCIENNE n'est pas un blocage en cours : le cm_id a
+    fini par se libérer). Lit la ligne « CMWEDGE|<dernier horodatage dmesg>|<uptime> »."""
+    for line in (out or "").splitlines():
+        if line.startswith("CMWEDGE|"):
+            g = line.strip().split("|")
+            try:
+                return len(g) >= 3 and bool(g[1]) and int(g[2]) - int(g[1]) <= _CMWEDGE_RECENT_S
+            except ValueError:
+                return False
+    return False
+
+
 def _mesure_noeud(node):
     """Relevé d'un nœud : liste des ports IB (state/rate/débit delta/erreurs), ou None si pas de
     device RDMA / hôte injoignable. Débit = Δcompteur ; port_*_data en unités de 4 octets (IB)."""
@@ -2101,7 +2135,8 @@ def _mesure_noeud(node):
     # tournait jamais. Résultat : relevé vide, `_mesure_noeud` → None, nœud absent de la Vue
     # d'ensemble sans un mot, alors que MAC/IP/voisin étaient parfaitement lisibles.
     rc, out, _ = node_driver.host_exec(
-        node, "(" + _IB_PROBE + ")\n" + _LLDP_PROBE.replace("%IFS%", ifs_sh), timeout=20)
+        node, "(" + _IB_PROBE + ")\n" + _LLDP_PROBE.replace("%IFS%", ifs_sh) + "\n" + _CMWEDGE_PROBE,
+        timeout=20)
     if rc != 0:
         return None
     # Voisins LLDP + MAC locale, par ifname (lignes « IF| »).
@@ -2156,7 +2191,7 @@ def _mesure_noeud(node):
         return None
     _prev[nid] = {"ports": cur_ports, "ts": now}
     _maybe_alert_errors(node, total_err)
-    return {"devices": devices, "ts": now}
+    return {"devices": devices, "ts": now, "cm_wedged": _cm_wedged(out)}
 
 
 def echantillonner_stats_all(force=False):
@@ -2260,6 +2295,8 @@ def readiness_for_node(node_id):
                         warnings.append(_t("service.rdma.ready.prefix_overlap",
                                            ifname=i["ifname"], cidr=cidr,
                                            sub_autre=autre["subnet"], autre=autre["ifname"]))
+    if (_stats.get(node_id) or {}).get("cm_wedged"):
+        reasons.append(_t("service.rdma.ready.cm_wedged"))
     active = [d for d in devs if str(d.get("state", "")).upper() == "ACTIVE"]
     if not devs:
         reasons.append(_t("service.rdma.ready.no_device"))
