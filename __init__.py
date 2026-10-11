@@ -310,6 +310,30 @@ def _ini_name(link_id):
 _noms_bloques = set()
 
 
+def _liberer_nom(node, nom):
+    """Détruit le conteneur `nom` s'il existe, puis vérifie que le nom est LIBRE.
+    → None si libre, sinon le message d'échec (et une alerte, une seule fois par nœud et par nom).
+
+    Un nom qui reste pris après destruction = un conteneur INDESTRUCTIBLE (processus en état D
+    dans la fermeture RDMA du noyau, cf. `_etablir_verrouille`) : seul un redémarrage du nœud le
+    libère, et `systemctl reboot` lui-même y reste bloqué."""
+    node_driver.container_action(node, nom, "destroy")
+    if not _conteneur_present(node, nom):
+        return None
+    _cle = (node.get("id"), nom)
+    if _cle not in _noms_bloques:
+        _noms_bloques.add(_cle)
+        db_add_alert(
+            "Nœud %s : le conteneur %s ne peut pas être détruit (processus bloqué dans la "
+            "fermeture RDMA du noyau, état D). Son nom reste pris et le lien ne pourra pas "
+            "se rétablir avant un REDÉMARRAGE du nœud — par sysrq, un `reboot` ordinaire "
+            "attendrait ce processus indéfiniment."
+            % (node.get("name") or node.get("id"), nom),
+            "error", node_id=node.get("id"), kind="net")
+    return ("conteneur %s indestructible sur %s (processus bloqué en état D dans la pile RDMA) "
+            "— redémarrage du nœud nécessaire" % (nom, node.get("name") or node.get("id")))
+
+
 def _conteneur_present(node, nom):
     """Un conteneur de ce nom existe-t-il sur le nœud (quel que soit son état) ?
 
@@ -1182,27 +1206,23 @@ def _etablir_verrouille(link_id):
         # retentatives toutes les 60 s, pendant que trois conteneurs lisaient la réplique périmée.
         # On repart donc d'un nom LIBRE, systématiquement : détruire un conteneur qu'on s'apprête
         # à recréer à l'identique n'a aucun coût, et c'est la seule façon de sortir de la boucle.
-        node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
         # …et si le nom N'EST TOUJOURS PAS LIBRE, c'est que le conteneur est INDESTRUCTIBLE.
         # Vu sur r620-1 le 2026-08-12 : `mxl-fabrics-demo` en état **D (disk sleep)**, bloqué dans
         # `cm_destroy_id [ib_cm] ← _destroy_id [rdma_cm] ← ucma_close ← do_exit` — le processus est
         # DÉJÀ en train de mourir et reste coincé dans la fermeture de connexion du gestionnaire
         # RDMA du noyau. Un état D ne se tue pas : ni `docker rm -f`, ni SIGKILL. Le nom est pris
-        # jusqu'au REDÉMARRAGE du nœud (piste firmware bnxt, cf. r620-1).
-        # Retenter toutes les 60 s pendant des heures ne sert alors à RIEN et noie le journal :
-        # on échoue explicitement, avec le seul message qui mène à l'action.
-        if _conteneur_present(dst_node, _tgt_name(link_id)):
-            _cle = (dst_node.get("id"), _tgt_name(link_id))
-            if _cle not in _noms_bloques:
-                _noms_bloques.add(_cle)
-                db_add_alert(
-                    "Nœud %s : le conteneur %s ne peut pas être détruit (processus bloqué dans la "
-                    "fermeture RDMA du noyau, état D). Son nom reste pris et le lien ne pourra pas "
-                    "se rétablir avant un REDÉMARRAGE du nœud."
-                    % (dst_node.get("name") or dst_node.get("id"), _tgt_name(link_id)),
-                    "error", node_id=dst_node.get("id"), kind="net")
-            return _fail("conteneur %s indestructible (processus bloqué en état D dans la pile "
-                         "RDMA) — redémarrage du nœud nécessaire" % _tgt_name(link_id))
+        # jusqu'au REDÉMARRAGE du nœud. Retenter toutes les 60 s ne sert alors à RIEN : on échoue
+        # explicitement, avec le seul message qui mène à l'action.
+        # ★ LES DEUX EXTRÉMITÉS, ET AVANT DE CRÉER QUOI QUE CE SOIT (2026-10-11). Le garde ne
+        # couvrait que la CIBLE. Le lien #3940 avait son INITIATEUR bloqué en D sur r620-2 : il a
+        # retenté 5 015 fois en quatre jours (« Conflict … rdma-ini-3940 is already in use »), et
+        # à CHAQUE tentative créait puis détruisait la cible sur dl360-1 — c'est-à-dire répétait,
+        # 5 000 fois, la fermeture RDMA même qui produit ces blocages. Les deux noms sont donc
+        # libérés et vérifiés ici, avant la cible.
+        for _noeud, _nom in ((dst_node, _tgt_name(link_id)), (src_node, _ini_name(link_id))):
+            _bloque = _liberer_nom(_noeud, _nom)
+            if _bloque:
+                return _fail(_bloque)
         ok, r = node_driver.run_container(dst_node, _fabrics_spec(_tgt_name(link_id),
                                                                   _image_for_node(dst_node), dst_node, tgt_argv, dst_devs))
         if not ok:
@@ -1231,7 +1251,6 @@ def _etablir_verrouille(link_id):
         if not src_devs:
             node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
             return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud source")
-        node_driver.container_action(src_node, _ini_name(link_id), "destroy")   # cf. côté cible
         ok, r = node_driver.run_container(src_node, _fabrics_spec(_ini_name(link_id),
                                                                   _image_for_node(src_node), src_node, ini_argv, src_devs))
         if not ok:
