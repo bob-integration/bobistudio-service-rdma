@@ -2717,7 +2717,11 @@ def verifier_fraicheur_flux(dry_run=False):
             continue
         for cons in ports.get("consumes") or []:
             shm = (cons.get("shm") or "").strip()
-            if not shm or "_audio" in shm or "_anc" in shm:
+            # Vidéo seulement : un flux audio ou ANC n'a pas de lastWriteTime lisible. Le tri se
+            # fait sur le KIND du port, le nom n'étant qu'un repli — `player-banc_monitor`, audio
+            # sans « _audio » dans son nom, levait une fausse alerte « plus alimenté » (2026-10-11).
+            kind = (cons.get("kind") or cons.get("essence") or "video")
+            if not shm or kind != "video" or "_audio" in shm or "_anc" in shm:
                 continue
             par_noeud.setdefault(nid, {}).setdefault(shm, []).append(c.get("hostname") or str(c.get("vmid")))
 
