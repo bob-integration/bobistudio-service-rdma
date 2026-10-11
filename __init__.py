@@ -2302,7 +2302,7 @@ def readiness_for_node(node_id):
         reasons.append(_t("service.rdma.ready.no_device"))
     elif not active:
         reasons.append(_t("service.rdma.ready.link_down"))
-    return {"ready": bool(addr and active), "reasons": reasons, "warnings": warnings,
+    return {"ready": bool(addr and active and not (_stats.get(node_id) or {}).get("cm_wedged")), "reasons": reasons, "warnings": warnings,
             "addr": addr, "addrs": ifs, "devices": devs}
 
 
