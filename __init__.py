@@ -2903,6 +2903,62 @@ def purger_liens_sans_consommateur(dry_run=False):
     return morts
 
 
+_source_deplacee_signalee = set()   # liens MANUELS déjà signalés (on ne les supprime pas)
+
+
+def retirer_liens_source_deplacee():
+    """Retire les liens AUTOMATIQUES dont le conteneur source n'est plus sur le nœud source du lien.
+    → liste des ids retirés.
+
+    POURQUOI (2026-10-11). Une migration garde le vmid et change le nœud ; elle ne passe
+    volontairement PAS par la destruction (qui couperait les liens), et confie la remise en ordre
+    à `reconcilier_cables` — dont le commentaire, côté migration, promettait que « ceux devenus
+    locaux n'en ont plus besoin ». Mais cette passe ne savait que CRÉER. Liens #3939/#3940 : source
+    `avsync` (1122) migrée sur r620-2 le 7 octobre, revenue ensuite sur dl360-1 — la destination
+    même des liens. Ils ont attendu quatre jours un flux qui ne serait plus jamais produit sur
+    r620-2, et l'initiateur de #3940, coincé en état D, a fait boucler l'établissement 5 015 fois.
+    Pire, une source partie sur un TROISIÈME nœud aurait vu son ancien lien BLOQUER la création
+    du bon : un lien existant pour (flux, destination) suffit à ce que la création l'ignore.
+
+    Deux cas, un seul geste (`arreter_replication`) :
+      • source arrivée SUR la destination → plus besoin de réplication, le bus local suffit ;
+      • source partie sur un autre nœud → la passe de création qui suit pose le bon lien.
+    La réplique n'est jamais supprimée quand un producteur local porte le même flux
+    (`_replique_supprimable`) : son uuid est dérivé du nom, ce serait le flux VIVANT.
+    Les consommateurs ne sont PAS décâblés : le câble reste juste, seul le transport change.
+
+    Un lien MANUEL (auto_cable=0) est une décision humaine : il est signalé une fois, pas retiré."""
+    retires = []
+    for l in db_list_rdma_links():
+        if not l.get("src_vmid"):
+            continue
+        c = db_get_container(l["src_vmid"])
+        if not c or c.get("node_id") is None:
+            continue            # source absente : c'est le contrôle (0) de `verifier_liens`
+        ici, avant, dst = int(c["node_id"]), int(l["src_node_id"]), int(l["dst_node_id"])
+        if ici == avant:
+            continue
+        lid, flow = l["id"], l.get("src_flow")
+        noeud = (db_get_node(ici) or {}).get("name") or ici
+        if not l.get("auto_cable"):
+            if lid not in _source_deplacee_signalee:
+                _source_deplacee_signalee.add(lid)
+                db_add_alert(f"Lien RDMA #{lid} ({flow}) : sa source (conteneur {l['src_vmid']}) est "
+                             f"maintenant sur {noeud}, plus sur le nœud source du lien. Lien "
+                             f"manuel : il n'est pas retiré automatiquement — à recréer ou "
+                             f"supprimer.", "warning", node_id=dst, kind="net")
+            continue
+        arreter_replication(lid)
+        retires.append(lid)
+        motif = ("elle est maintenant sur le nœud destination, le bus local suffit" if ici == dst
+                 else "elle est maintenant sur %s, un nouveau lien est posé depuis ce nœud" % noeud)
+        log.warning("RDMA #%s (%s) retiré : source %s déplacée (nœud %s → %s)",
+                    lid, flow, l["src_vmid"], avant, ici)
+        db_add_alert(f"Lien RDMA #{lid} ({flow}) retiré : sa source (conteneur {l['src_vmid']}) a "
+                     f"changé de nœud — {motif}.", "info", node_id=dst, kind="net")
+    return retires
+
+
 def reconcilier_cables(force=False):
     """Crée le lien RDMA MANQUANT de tout câble inter-nœud. Retourne la liste des flux traités.
 
@@ -2933,6 +2989,12 @@ def reconcilier_cables(force=False):
         return []
     _reconcile_m = now
 
+    # D'abord RETIRER ce qui n'a plus d'objet, ENSUITE créer : un lien périmé compte dans `deja`
+    # et empêcherait sinon de poser le bon (cf. `retirer_liens_source_deplacee`).
+    try:
+        retirer_liens_source_deplacee()
+    except Exception as e:
+        log.warning("RDMA : contrôle des sources déplacées impossible (%s)", e)
     prod, cons = _cablage_flotte()
     deja = {(l.get("src_flow"), int(l.get("dst_node_id") or 0)) for l in db_list_rdma_links()}
     faits = []
