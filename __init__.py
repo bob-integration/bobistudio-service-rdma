@@ -966,6 +966,189 @@ def _launch_etablir(link_id):
     threading.Thread(target=_run, daemon=True).start()
 
 
+# ─── Vigie de GÉNÉRATION : un flux recréé est ré-établi en ~1 s, pas en 40 ──────────────────────
+# ★ POURQUOI (2026-10-12). Un producteur qui RECRÉE son flux — l'OSD du player qu'on coupe puis
+# rallume (désactivé = flux retiré du domaine), un `rmtree` de bobimxl sur définition divergente,
+# un moteur recréé — laisse l'initiateur accroché à l'ANCIEN répertoire, supprimé : il n'envoie
+# plus rien de valable, et la cible garde la tête de la génération morte. Le seul contrôle qui le
+# voyait était celui de génération de `verifier_liens` : passe de 30 s (main.py), écart exigé sur
+# DEUX relevés, puis ré-établissement. Mesuré sur le banc (player-banc_osd → moniteur de dell-1) :
+# 51 s et 40 s entre la réactivation de l'OSD et l'image revenue.
+#
+# Le critère est EXACT et ne coûte qu'un `stat` : l'identité du répertoire du flux (inode + date
+# de naissance, tmpfs) est celle que l'initiateur et la cible ont ouverte à l'établissement. Elle
+# change si et seulement si le flux a été recréé — un producteur qui redémarre en RÉATTACHANT son
+# flux (même définition) la garde, et rien n'est relancé, à raison : l'initiateur suit toujours le
+# bon anneau. Les index de tête, eux, ne disent rien (dérivés du temps, cf. `_flow_head`).
+#
+# ⚠ ON RELANCE LES DEUX CONTENEURS, JAMAIS L'INITIATEUR SEUL — mesuré le 2026-10-12 : un initiateur
+# relancé contre une cible restée en place se reconnecte, et la cible compte 50 grains/s… à ZÉRO
+# tranche (« 53190 slices » figé). La tête de la réplique avance, `lastWriteTime` est frais, tous
+# les contrôles de ce module la disent saine — et le moniteur aval rejette chaque grain comme
+# invalide (`invalid_grains`, 0 i/s). Un `_etablir` complet coûte ~2 s et n'a pas ce défaut.
+#
+# Ce que la vigie NE fait PAS : agir sur un flux ABSENT (OSD éteint, producteur arrêté). Les
+# conteneurs de réplication restent en place, inertes ; le ré-établissement part à la réapparition.
+# Rien n'est ajouté côté producteur : « désactivé = aucune ressource » reste vrai.
+_GEN_WATCH_S = 1.0             # période de la vigie (un `stat` groupé par nœud, ~20 ms)
+_GEN_REARM_MIN_S = 5.0         # écart min entre deux ré-établissements rapides d'un même lien
+_GEN_BURST_N = 6               # au-delà de N ré-établissements rapides…
+_GEN_BURST_WINDOW_S = 120.0    # …dans cette fenêtre, la vigie lâche le lien (producteur qui boucle)
+_gen_ident = {}                # link_id -> {"src": ident|None, "dst": ident|None} (génération SUIVIE)
+_gen_hist = {}                 # link_id -> deque des monotones des ré-établissements rapides
+_gen_thread = [None]
+_gen_thread_lock = threading.Lock()
+
+
+def _flow_identities(node, uuids):
+    """{uuid: "inode:naissance"} des répertoires de flux PRÉSENTS sur `node`, en UN aller-retour.
+
+    → None si la mesure est IMPOSSIBLE (nœud injoignable, erreur d'agent), {} si aucun de ces flux
+    n'existe. La vigie ne conclut rien ni de l'un ni de l'autre : seule une identité PRÉSENTE et
+    DIFFÉRENTE de celle suivie déclenche quelque chose — un hoquet d'agent ne peut donc rien relancer."""
+    uuids = [u for u in (uuids or []) if u]
+    if not (node and uuids):
+        return {}
+    cmd = ("cd /dev/shm/mxl 2>/dev/null && stat -c '%%n %%i %%W' %s 2>/dev/null; true"
+           % " ".join(shlex.quote(u + ".mxl-flow") for u in uuids))
+    try:
+        rc, out, _ = node_driver.host_exec(node, cmd, timeout=5)
+    except Exception:                                                       # noqa: BLE001
+        return None
+    if rc != 0:
+        return None
+    return _parse_identities(out)
+
+
+def _parse_identities(out):
+    """Sortie de `stat -c '%n %i %W'` → {uuid: "inode:naissance"}. Pure (testée hors ligne)."""
+    ids = {}
+    for ligne in (out or "").splitlines():
+        p = ligne.split()
+        if len(p) != 3 or not p[0].endswith(".mxl-flow"):
+            continue
+        ids[p[0][:-len(".mxl-flow")]] = "%s:%s" % (p[1], p[2])
+    return ids
+
+
+def _gen_verdict(suivie, courante):
+    """Compare la génération SUIVIE par le lien à celle qui existe maintenant. Pure.
+      'adopt'     : rien de suivi (lien établi avant le démarrage de ce process) → on adopte
+                    l'existante, le contrôle lent de `verifier_liens` reste le filet ;
+      'wait'      : flux absent ou non mesuré → rien à faire, ni à conclure ;
+      'ok'        : même génération ;
+      'recreated' : le flux a été RECRÉÉ depuis l'établissement → ré-établir."""
+    if courante is None:
+        return "wait"
+    if suivie is None:
+        return "adopt"
+    return "ok" if suivie == courante else "recreated"
+
+
+def _gen_record(link_id, src_ident, dst_ident):
+    _gen_ident[link_id] = {"src": src_ident, "dst": dst_ident}
+
+
+def _gen_forget(link_id):
+    _gen_ident.pop(link_id, None)
+    _gen_hist.pop(link_id, None)
+
+
+def _gen_burst_ok(link_id, now):
+    """Anti-boucle : vrai si un ré-établissement rapide est permis maintenant pour ce lien.
+    Un producteur en crash-loop recréerait son flux toutes les secondes ; chaque ré-établissement
+    ferme une connexion RDMA (opération qui a déjà bloqué des nœuds en état D, cf. `_liberer_nom`).
+    Au-delà de la rafale on rend la main au contrôle lent, qui garde son propre rythme."""
+    h = _gen_hist.setdefault(link_id, deque(maxlen=_GEN_BURST_N + 1))
+    while h and now - h[0] > _GEN_BURST_WINDOW_S:
+        h.popleft()
+    if h and now - h[-1] < _GEN_REARM_MIN_S:
+        return False
+    if len(h) >= _GEN_BURST_N:
+        return False
+    h.append(now)
+    return True
+
+
+def _gen_watch_once():
+    """Une passe de la vigie. → liste des link_id ré-établis (pour les tests et le journal)."""
+    liens = [l for l in db_list_rdma_links()
+             if l.get("status") == "running" and l["id"] not in _inflight]
+    if not liens:
+        return []
+    noeuds, par_noeud = {}, {}
+    for l in liens:
+        u = _bobimxl().flow_id(l["src_flow"])
+        for cote in ("src", "dst"):
+            nid = l["%s_node_id" % cote]
+            par_noeud.setdefault(nid, set()).add(u)
+    for nid, uu in par_noeud.items():
+        n = db_get_node(nid)
+        if not n or str(n.get("status") or "").lower() == "down":
+            noeuds[nid] = None
+            continue
+        noeuds[nid] = _flow_identities(n, sorted(uu))
+    now = time.monotonic()
+    relances = []
+    for l in liens:
+        lid = l["id"]
+        u = _bobimxl().flow_id(l["src_flow"])
+        suivi = _gen_ident.setdefault(lid, {"src": None, "dst": None})
+        recree = []
+        for cote in ("src", "dst"):
+            ids = noeuds.get(l["%s_node_id" % cote])
+            cur = None if ids is None else ids.get(u)
+            v = _gen_verdict(suivi.get(cote), cur)
+            if v == "adopt":
+                suivi[cote] = cur
+            elif v == "recreated":
+                recree.append(cote)
+        if not recree or not _gen_burst_ok(lid, now):
+            continue
+        quoi = " et ".join({"src": "la source", "dst": "la réplique"}[c] for c in recree)
+        log.info("RDMA #%s : %s a été recréée (%s) — ré-établissement immédiat", lid, quoi, l["src_flow"])
+        db_add_alert(f"Lien RDMA #{lid} ({l['src_flow']}) : {quoi} a été recréée (nouvelle "
+                     f"génération du flux) — ré-établissement immédiat", "info", kind="net")
+        db_update_rdma_link(lid, status="pending",
+                            notes="flux recréé (nouvelle génération) : ré-établissement…")
+        # Les relevés du contrôle lent décrivent l'ancienne génération : on les oublie, sinon il
+        # conclurait sur une base périmée juste après le ré-établissement.
+        _generation.pop(lid, None)
+        _progres.pop(lid, None)
+        _stall_episode.pop(lid, None)
+        _dst_absent.pop(lid, None)
+        _gen_ident.pop(lid, None)
+        _launch_etablir(lid)
+        relances.append(lid)
+    # Liens disparus : on ne garde pas leur génération (un id réattribué en hériterait).
+    vivants = {l["id"] for l in db_list_rdma_links()}
+    for lid in [k for k in _gen_ident if k not in vivants]:
+        _gen_forget(lid)
+    return relances
+
+
+def _gen_watch_loop():
+    while True:
+        try:
+            _gen_watch_once()
+        except Exception as e:                                              # noqa: BLE001
+            log.warning("RDMA : vigie de génération en échec (%s)", e)
+        time.sleep(_GEN_WATCH_S)
+
+
+def ensure_generation_watcher():
+    """Démarre la vigie (une fois par process). Appelée par `verifier_liens`, donc seulement dans
+    le process qui réconcilie réellement les liens — jamais dans un test ou un script qui importe
+    le module."""
+    with _gen_thread_lock:
+        t = _gen_thread[0]
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=_gen_watch_loop, daemon=True, name="rdma-generation")
+        _gen_thread[0] = t
+        t.start()
+
+
 def _source_flow_present(src_node, flow):
     """La source EXISTE-T-ELLE sur le nœud source ? Teste la présence du répertoire de flux MXL
     (`/dev/shm/mxl/<uuid>.mxl-flow`) — indépendant du type (vidéo/audio/ANC), contrairement à
@@ -1053,7 +1236,15 @@ def _etablir(link_id):
         if _v is None:
             _v = _etablir_locks[link_id] = threading.Lock()
     with _v:
-        return _etablir_verrouille(link_id)
+        # La génération suivie décrit l'établissement PRÉCÉDENT : on l'oublie pendant celui-ci (la
+        # vigie ne regarde de toute façon que les liens 'running'), elle est relevée à la fin.
+        _gen_ident.pop(link_id, None)
+        _t0 = time.monotonic()
+        try:
+            return _etablir_verrouille(link_id)
+        finally:
+            log.info("RDMA #%s : établissement terminé en %.1f s (statut %s)", link_id,
+                     time.monotonic() - _t0, (db_get_rdma_link(link_id) or {}).get("status"))
 
 
 def _etablir_verrouille(link_id):
@@ -1246,6 +1437,9 @@ def _etablir_verrouille(link_id):
             logs = " | ".join(node_driver.container_logs(dst_node, _tgt_name(link_id), tail=20))
             return _fail(f"target-info non produit en {TARGET_INFO_TIMEOUT_S}s (logs target : {logs[:400]})")
         db_update_rdma_link(link_id, target_info=tinfo)
+        # Génération de la réplique telle que la cible vient de l'ouvrir (créée ou réattachée).
+        _dst_ident = (_flow_identities(dst_node, [_bobimxl().flow_id(flow)]) or {}).get(
+            _bobimxl().flow_id(flow))
 
         # 4) target-info copié sur le nœud source + conteneur INITIATOR (émetteur) qui pousse les grains.
         _host_write(src_node, tinfo_file, tinfo)
@@ -1254,6 +1448,10 @@ def _etablir_verrouille(link_id):
                     "--node", ini_addr, "--service", str(port), "--provider", prov,
                     "--target-info", "@/dev/shm/" + tinfo_file]
         src_devs = _ib_device_files(src_node)
+        # Génération de la source relevée JUSTE AVANT que l'initiateur ne l'ouvre. Si elle est
+        # recréée entre les deux, la vigie verra une différence et ré-établira une fois de trop :
+        # sans dommage, alors que l'ordre inverse pourrait manquer une recréation.
+        _src_ident = (_flow_identities(src_node, [uuid]) or {}).get(uuid)
         if not src_devs:
             node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
             return _fail("aucun device RDMA (/dev/infiniband/*) sur le nœud source")
@@ -1265,6 +1463,7 @@ def _etablir_verrouille(link_id):
 
         db_update_rdma_link(link_id, status="running", notes="",
                             flow_format=(json.dumps(flow_fmt) if flow_fmt else None))
+        _gen_record(link_id, _src_ident, _dst_ident)
         # Lot de synchro EFFECTIF : on ne l'inscrit que si la cible a créé la réplique, parce que
         # c'est le seul cas où l'option a été lue. Sur une réplique réattachée on ne sait pas, et
         # écrire le voulu ferait de la colonne un doublon du réglage — donc un témoin qui confirme
@@ -1373,6 +1572,7 @@ def arreter_replication(link_id):
     _progres.pop(link_id, None)
     _stall_episode.pop(link_id, None)
     _reconcile_ts.pop(link_id, None)
+    _gen_forget(link_id)
     return True
 
 
@@ -1481,6 +1681,7 @@ def verifier_liens():
       • 'pending' → relance un établissement ORPHELIN (aucun thread in-flight : redémarrage orchestrateur).
       • 'running' → conteneur tombé : 'error' si la source est toujours là (vrai problème), sinon
                     'waiting' (le producteur a disparu, on reprendra). Puis propagation de FORMAT."""
+    ensure_generation_watcher()     # détection RAPIDE d'un flux recréé (cf. la vigie plus haut)
     now = time.monotonic()
     for l in db_list_rdma_links():
         lid, flow, status = l["id"], l["src_flow"], l.get("status")
