@@ -1470,34 +1470,24 @@ def _etablir_verrouille(link_id):
         # toujours, c'est-à-dire pas un témoin.
         if _creera_replique:
             db_update_rdma_link(link_id, sync_batch=_n_sb)
-        # ── SOURCE TRANCHÉE RÉPLIQUÉE : 12 IMAGES DE RETARD, EN SILENCE ─────────────────────────
-        # Reproduit proprement le 2026-08-11, une seule variable, lien inchangé (âge absolu du
-        # contenu, lu sur le nœud de la réplique) :
-        #     source TRANCHÉE ....... 11,75 images, image DÉCHIRÉE (bandes de trames différentes)
-        #     source monolithique ...  1,75 image,  image propre
-        # Sur le nœud PRODUCTEUR, au même index imposé, le proxy porte exactement le timecode de sa
-        # source et n'est pas déchiré : le producteur est irréprochable, le défaut naît au passage
-        # du lien. ÉLIMINÉS par mesure : `slice_height` de la réplique (1,85 vs 1,80),
-        # `mxl_sync_batch` 2→30 (aucun effet, donc pas un coût par rendez-vous), l'âge du lien
-        # (un lien de 100 s donne le même chiffre), la profondeur de l'anneau TX.
-        # Reste `mxl-fabrics-demo` lisant une source committée progressivement — binaire tiers
-        # (SDK 1.1.0-beta-1), sans réglage exposé côté initiator.
-        #
-        # POURQUOI UNE ALERTE ET PAS UN CORRECTIF : on ne peut rien y faire ici, mais on peut
-        # cesser de le subir sans le savoir. `slice_mode_global` étant activable d'un clic, un
-        # producteur tranché dont le consommateur est sur un AUTRE nœud paie 12 images sans qu'un
-        # seul compteur ne bronche — cadence nominale, lien « running », aucune erreur. C'est
-        # exactement le profil d'anomalie que ce dépôt a déjà payé cher plusieurs fois.
-        try:
-            if "slice_height" in (json.loads(flow_json) or {}):
-                db_add_alert(
-                    f"Flux « {flow} » répliqué alors qu'il est publié EN TRANCHES : sa réplique "
-                    f"accusera ~12 images de retard et des images déchirées (défaut mxl-fabrics, "
-                    f"cf. services/rdma). Le mode tranche ne paie qu'à l'INTÉRIEUR d'un nœud — "
-                    f"passer ce producteur en image entière, ou rapprocher son consommateur.",
-                    "warning", node_id=dst_node.get("id"), kind="net")
-        except Exception:                      # une alerte ne doit jamais faire échouer un lien
-            pass
+        # ── SOURCE TRANCHÉE RÉPLIQUÉE : PLUS D'ALERTE, PARCE QUE PLUS DE DÉFAUT (2026-10-12) ────
+        # Ici se trouvait une alerte « sa réplique accusera ~12 images de retard et des images
+        # déchirées », posée à CHAQUE établissement d'un lien sur un flux portant `slice_height`.
+        # Elle ne mesurait rien : c'était la PRÉDICTION figée d'un constat du 2026-08-11 (SDK
+        # 1.1.0-beta-1, 11,75 images, image déchirée), antérieur aux deux correctifs de
+        # l'initiateur du 2026-08-14 (curseur de tranche remis à zéro, FI_FENCE sur la
+        # notification — patches de plugins/_compute_runtime) et à la bascule en v1.1.0. Émise 603
+        # fois du 2026-09-30 au 2026-10-12, elle a fini par passer pour un fait.
+        # MESURÉ le 2026-10-12 (bobi-compute:0.59, libmxl 1.1.0 g8f3f1096, dl360-1 → dell-1,
+        # contenu comparé AU MÊME INDEX des deux côtés, tranches estampillées) :
+        #     mire `avsync` tranchée (36 lignes), 1997 images ... 1997 exactes, 0 déchirée,
+        #                                                         réplique +4,9 ms sur la source
+        #     producteur de banc tranché / monolithique ........ exacts, +3,7 ms tous les deux
+        #     tranché, lot de synchro 2 ......................... exact, +0,4 ms
+        # Le mode tranche franchit donc le lien sans retard ni déchirure. Banc :
+        # tools/bancs/rdma_tranche/. Ce qui reste VRAI et n'a rien de propre au RDMA : un index
+        # SAUTÉ par un producteur en retard laisse dans sa case l'image d'un tour d'anneau plus tôt
+        # (10 grains) — cf. MXL_GRAIN_FLAG_INVALID, filtré côté lecteur dans bobimxl.
         db_add_alert(f"Lien RDMA #{link_id} établi : {flow} ({src_node.get('name') or src_node.get('host')}"
                      f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info", kind="net")
     except Exception as e:  # noqa: BLE001 — remonté en alerte, jamais d'exception au thread
