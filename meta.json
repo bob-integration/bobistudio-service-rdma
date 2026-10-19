@@ -1,7 +1,10 @@
 {
-  "version": "0.16.0",
-  "published_at": "2026-07-28",
+  "version": "0.16.1",
+  "published_at": "2026-10-19",
   "changes": {
+    "Un lien dont la source a disparu passe en attente (0.16.1)": [
+      "Un flux source RETIRÉ du nœud source (voie DeckLink repassée en sortie, avec son audio et son ANC) laissait son lien « running » indéfiniment, réplique figée chez les consommateurs : la surveillance ne concluait rien d'une tête source illisible. Elle distingue désormais un flux ABSENT (répertoire disparu, confirmé sur deux relevés) d'un en-tête pas encore écrit : le lien passe en attente, avec une alerte, et repart seul au retour de la source. Relevé le 2026-10-19 sur trois liens de decklink-dell1."
+    ],
     "Refus des chemins morts + visibilité de la redondance (0.16.0)": [
       "`_alloc_path` écarte les chemins dont un port est PROUVÉ hors service. Constaté sur le parc : neuf liens partant d'un port « No cable », chacun démarrant deux conteneurs qui échouent, retentés à chaque passe. Le service savait que le port n'avait pas de porteuse — rien ne le lui demandait. Le refus porte une raison qui NOMME les ports, seule information menant au geste utile (rebrancher).",
       "TRI-ÉTAT respecté : seul un chemin prouvé mort est écarté. Un chemin d'état inconnu (relevé absent, nœud pas encore sondé) reste candidat en second choix — bloquer sur une sonde muette empêcherait tout câblage après un redémarrage.",

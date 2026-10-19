@@ -923,6 +923,8 @@ _FMT_CHECK_INTERVAL_S = 15  # cadence max de la sonde de format d'un lien 'runni
 _progres = {}               # link_id -> (monotone, headIndex source, headIndex réplica) du dernier relevé
 _dst_absent = {}            # link_id -> monotone du 1er relevé « réplique ABSENTE alors que la source
                             # produit ». Deux relevés consécutifs = panne confirmée (cf. verifier_liens).
+_src_absent = {}            # link_id -> monotone du 1er relevé « flux SOURCE absent du nœud source »
+                            # (répertoire disparu, pas seulement figé). Deux relevés = source partie.
 _cadence = {}               # link_id -> (grains/s observés sur la SOURCE, monotone du calcul)
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
@@ -1855,10 +1857,38 @@ def verifier_liens():
                     continue
                 _dst_absent[lid] = now
                 _progres.pop(lid, None)
+            elif (_src_head is None and _dst_head is not None
+                  and not _source_flow_present(src_node, flow)):
+                # ★ SOURCE PARTIE — son répertoire de flux n'existe PLUS sur le nœud source.
+                #
+                # Ce cas tombait dans « source illisible, on ne conclut rien » ci-dessous, et le
+                # contrôle (a quater) — source éteinte — n'est atteint que si les DEUX têtes se
+                # lisent. Un producteur qui RETIRE son flux (voie DeckLink repassée en sortie,
+                # flux audio/ANC supprimé avec elle) laissait donc son lien 'running' pour
+                # toujours, réplique figée chez les consommateurs. Relevé le 2026-10-19 :
+                # #4013, #4026 et #4027 (voies 1 et 2 de decklink-dell1) 'running' depuis 2 h,
+                # source absente, réplique immobile.
+                #
+                # On distingue bien l'ABSENCE (test -d négatif) de l'illisibilité (en-tête pas
+                # encore écrit) : seule la première conclut. Anti-thrash : deux relevés.
+                _dst_absent.pop(lid, None)
+                _progres.pop(lid, None)
+                if _src_absent.get(lid):
+                    _src_absent.pop(lid, None)
+                    _stall_episode.pop(lid, None)
+                    db_update_rdma_link(lid, status="waiting",
+                                        notes="flux source absent du nœud source (producteur "
+                                              "arrêté ou reconfiguré) — en attente de son retour")
+                    db_add_alert(f"Lien RDMA #{lid} ({flow}) : le flux source n'existe plus sur "
+                                 f"{(src_node or {}).get('name') or '?'} — lien en attente",
+                                 "info", kind="net")
+                    continue
+                _src_absent[lid] = now
             elif _src_head is None or _dst_head is None:
                 # Source illisible (ou pas encore un grain commité) : mesure impossible, on ne
                 # conclut rien et on repart d'un relevé neuf.
                 _dst_absent.pop(lid, None)
+                _src_absent.pop(lid, None)
                 _progres.pop(lid, None)
             else:
                 # Cadence OBSERVÉE de la source, tant qu'on tient les deux relevés et leur écart
@@ -1869,6 +1899,7 @@ def verifier_liens():
                     if _dt > 0:
                         _cadence[lid] = ((_src_head - _vu[1]) / _dt, now)
                 _dst_absent.pop(lid, None)      # réplique de nouveau lisible
+                _src_absent.pop(lid, None)
                 _progres[lid] = (now, _src_head, _dst_head)
                 # ★ RÉPLIQUE D'UNE AUTRE GÉNÉRATION (2026-08-14) — le trou que tous les contrôles
                 # ci-dessus laissaient passer.
