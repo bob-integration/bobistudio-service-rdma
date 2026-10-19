@@ -1,7 +1,10 @@
 {
-  "version": "0.16.1",
+  "version": "0.16.2",
   "published_at": "2026-10-19",
   "changes": {
+    "Ramassage périodique des conteneurs de réplication orphelins (0.16.2)": [
+      "Le ramasse-miettes des conteneurs `rdma-ini-*` / `rdma-tgt-*` dont le lien n'existe plus était écrit mais jamais appelé. Il tourne désormais dans la boucle de surveillance, toutes les 10 minutes, et ne détruit qu'un conteneur vu orphelin à DEUX passes de suite — un lien retiré de la base a l'air orphelin le temps que ses conteneurs soient détruits. Relevé le 2026-10-19 : trois orphelins sur r620-1, dont deux initiateurs debout depuis deux jours."
+    ],
     "Un lien dont la source a disparu passe en attente (0.16.1)": [
       "Un flux source RETIRÉ du nœud source (voie DeckLink repassée en sortie, avec son audio et son ANC) laissait son lien « running » indéfiniment, réplique figée chez les consommateurs : la surveillance ne concluait rien d'une tête source illisible. Elle distingue désormais un flux ABSENT (répertoire disparu, confirmé sur deux relevés) d'un en-tête pas encore écrit : le lien passe en attente, avec une alerte, et repart seul au retour de la source. Relevé le 2026-10-19 sur trois liens de decklink-dell1."
     ],

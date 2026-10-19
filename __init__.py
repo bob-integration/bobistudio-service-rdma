@@ -3082,8 +3082,53 @@ def ramasser_conteneurs_orphelins(dry_run=True, inclure_actifs=True, nodes=None)
                         "nom": nom, "actif": actif})
     if dry_run:
         return vus
+    _detruire_orphelins(vus)
+    return vus
+
+
+_ORPHELINS_PERIODE_S = 600
+_orphelins_passe = {"t": None, "vus": set()}
+
+
+def ramasser_orphelins_periodique(now=None):
+    """Passe périodique du ramasse-miettes : détruit les conteneurs de réplication orphelins vus
+    DEUX FOIS de suite, à `_ORPHELINS_PERIODE_S` d'écart.
+
+    ★ La fonction existait, rien ne l'appelait. Relevé le 2026-10-19 : trois orphelins sur r620-1
+    (`rdma-ini-3988`, `rdma-ini-4003` debout depuis deux jours, `rdma-tgt-3917` mort), sur le nœud
+    même dont le gestionnaire RDMA du noyau était bloqué (`cm_destroy_id`) — un orphelin actif
+    tient une connexion RDMA que plus personne ne fermera.
+
+    La double observation n'est pas de la prudence gratuite : un lien est retiré de la base AVANT
+    que ses conteneurs soient détruits (`arreter_replication`) ; entre les deux, ils ont l'air
+    orphelins. Dix minutes plus tard, un conteneur toujours là sans lien l'est vraiment."""
+    now = time.monotonic() if now is None else now
+    t = _orphelins_passe["t"]
+    if t is not None and now - t < _ORPHELINS_PERIODE_S:
+        return []
+    _orphelins_passe["t"] = now
+    vus = ramasser_conteneurs_orphelins(dry_run=True)
+    cles = {(o["node_id"], o["nom"]) for o in vus}
+    confirmes = cles & _orphelins_passe["vus"]
+    _orphelins_passe["vus"] = cles
+    if not confirmes:
+        return []
+    from app.database import db_get_nodes
+    noeuds = [n for n in db_get_nodes() if n.get("id") in {nid for nid, _ in confirmes}]
+    # Re-lecture complète au moment de détruire, mais restreinte aux noms CONFIRMÉS : un lien
+    # recréé entre-temps sous le même identifiant retire son nom de la liste (re-vérifié en base).
+    detruits = []
+    for o in ramasser_conteneurs_orphelins(dry_run=True, nodes=noeuds):
+        if (o["node_id"], o["nom"]) in confirmes:
+            detruits.append(o)
+    if detruits:
+        _detruire_orphelins(detruits)
+    return detruits
+
+
+def _detruire_orphelins(liste):
     n = 0
-    for o in vus[:_ORPHELINS_MAX_PAR_PASSE]:
+    for o in liste[:_ORPHELINS_MAX_PAR_PASSE]:
         node = db_get_node(o["node_id"])
         if not node:
             continue
@@ -3093,12 +3138,12 @@ def ramasser_conteneurs_orphelins(dry_run=True, inclure_actifs=True, nodes=None)
         except Exception as e:                                              # noqa: BLE001
             log.warning("ramassage orphelins : %s sur %s non détruit (%s)", o["nom"], o["node"], e)
     if n:
-        actifs = sum(1 for o in vus[:_ORPHELINS_MAX_PAR_PASSE] if o["actif"])
+        actifs = sum(1 for o in liste[:_ORPHELINS_MAX_PAR_PASSE] if o["actif"])
         log.warning("ramassage RDMA : %d conteneur(s) orphelin(s) détruit(s) (%d actifs), "
-                    "%d restant(s)", n, actifs, max(0, len(vus) - n))
+                    "%d restant(s)", n, actifs, max(0, len(liste) - n))
         db_add_alert("%d conteneur(s) de réplication orphelin(s) détruit(s) — leur lien n'existait "
                      "plus. %d tenaient encore un port RDMA." % (n, actifs), "info", kind="net")
-    return vus
+    return n
 
 
 def purger_liens_sans_consommateur(dry_run=False):
