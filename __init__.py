@@ -3088,6 +3088,7 @@ def ramasser_conteneurs_orphelins(dry_run=True, inclure_actifs=True, nodes=None)
 
 _ORPHELINS_PERIODE_S = 600
 _orphelins_passe = {"t": None, "vus": set()}
+_orphelins_indestructibles = set()   # (node_id, nom) dont la destruction a ÉCHOUÉ : plus retentés
 
 
 def ramasser_orphelins_periodique(now=None):
@@ -3117,26 +3118,47 @@ def ramasser_orphelins_periodique(now=None):
     noeuds = [n for n in db_get_nodes() if n.get("id") in {nid for nid, _ in confirmes}]
     # Re-lecture complète au moment de détruire, mais restreinte aux noms CONFIRMÉS : un lien
     # recréé entre-temps sous le même identifiant retire son nom de la liste (re-vérifié en base).
-    detruits = []
+    # ⚠ Un orphelin INDESTRUCTIBLE (processus en état D dans la pile RDMA du noyau — r620-1 le
+    # 2026-10-19) le reste jusqu'au redémarrage du nœud. Le retenter toutes les dix minutes ne
+    # répare rien et coûte 45 s d'agent par conteneur : on le signale une fois, puis on l'oublie
+    # tant qu'il est là. Il disparaît de la liste au redémarrage du nœud, et l'ensemble avec.
+    _orphelins_indestructibles.intersection_update(cles)
+    cibles = []
     for o in ramasser_conteneurs_orphelins(dry_run=True, nodes=noeuds):
-        if (o["node_id"], o["nom"]) in confirmes:
-            detruits.append(o)
-    if detruits:
-        _detruire_orphelins(detruits)
-    return detruits
+        cle = (o["node_id"], o["nom"])
+        if cle in confirmes and cle not in _orphelins_indestructibles:
+            cibles.append(o)
+    if cibles:
+        _detruire_orphelins(cibles)
+    return cibles
 
 
 def _detruire_orphelins(liste):
-    n = 0
+    """Détruit les orphelins listés ; ne COMPTE que ce que l'agent a réellement détruit.
+
+    ⚠ `container_action` RETOURNE son échec (ok, err) au lieu de lever : la première version
+    comptait chaque appel comme une destruction, et annonçait « détruit » un conteneur bloqué
+    dans le noyau qui restait bel et bien debout."""
+    n, echecs = 0, []
     for o in liste[:_ORPHELINS_MAX_PAR_PASSE]:
         node = db_get_node(o["node_id"])
         if not node:
             continue
         try:
-            node_driver.container_action(node, o["nom"], "destroy")
-            n += 1
+            ok, err = node_driver.container_action(node, o["nom"], "destroy")
         except Exception as e:                                              # noqa: BLE001
-            log.warning("ramassage orphelins : %s sur %s non détruit (%s)", o["nom"], o["node"], e)
+            ok, err = False, e
+        if ok:
+            n += 1
+        else:
+            echecs.append(o)
+            _orphelins_indestructibles.add((o["node_id"], o["nom"]))
+            log.warning("ramassage orphelins : %s sur %s non détruit (%s)", o["nom"], o["node"], err)
+    if echecs:
+        noeuds = sorted({o["node"] or "?" for o in echecs})
+        db_add_alert("%d conteneur(s) de réplication orphelin(s) INDESTRUCTIBLE(S) sur %s — "
+                     "probablement bloqué(s) dans la pile RDMA du noyau ; seul un redémarrage du "
+                     "nœud les libère." % (len(echecs), ", ".join(noeuds)), "warning", kind="net")
     if n:
         actifs = sum(1 for o in liste[:_ORPHELINS_MAX_PAR_PASSE] if o["actif"])
         log.warning("ramassage RDMA : %d conteneur(s) orphelin(s) détruit(s) (%d actifs), "

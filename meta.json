@@ -1,7 +1,10 @@
 {
-  "version": "0.16.2",
+  "version": "0.16.3",
   "published_at": "2026-10-19",
   "changes": {
+    "Orphelin indestructible : signalé une fois, plus retenté (0.16.3)": [
+      "Un conteneur de réplication bloqué dans la pile RDMA du noyau ne se détruit pas : l'agent répond en échec. Le ramassage le comptait pourtant comme détruit et l'aurait annoncé toutes les dix minutes. Il ne compte plus que les destructions réelles, signale UNE fois les conteneurs indestructibles (seul un redémarrage du nœud les libère) et ne les retente plus tant qu'ils sont là."
+    ],
     "Ramassage périodique des conteneurs de réplication orphelins (0.16.2)": [
       "Le ramasse-miettes des conteneurs `rdma-ini-*` / `rdma-tgt-*` dont le lien n'existe plus était écrit mais jamais appelé. Il tourne désormais dans la boucle de surveillance, toutes les 10 minutes, et ne détruit qu'un conteneur vu orphelin à DEUX passes de suite — un lien retiré de la base a l'air orphelin le temps que ses conteneurs soient détruits. Relevé le 2026-10-19 : trois orphelins sur r620-1, dont deux initiateurs debout depuis deux jours."
     ],
