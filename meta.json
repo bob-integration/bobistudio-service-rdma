@@ -1,7 +1,10 @@
 {
-  "version": "0.16.3",
-  "published_at": "2026-10-19",
+  "version": "0.16.4",
+  "published_at": "2026-10-20",
   "changes": {
+    "Plus de relance en boucle quand l'interface RDMA d'un nœud a disparu (0.16.4)": [
+      "Un lien dont un des deux bouts n'a plus d'interface RDMA utilisable (adresse plus déclarée, ou interface introuvable sur le nœud) n'est plus relancé : il reste en attente, avec la raison dans sa note, et repart quand l'interface revient. Relevé le 2026-10-20 : la carte RDMA de dell-1, renommée par l'ajout d'une carte, a fait relancer ses liens environ une fois par minute pendant deux heures, 110 fois pour certains — un va-et-vient du même type que celui qui avait planté le noyau de r620-1. La réparation de l'interface elle-même est faite par l'orchestrateur (app/iface_identity.py)."
+    ],
     "Orphelin indestructible : signalé une fois, plus retenté (0.16.3)": [
       "Un conteneur de réplication bloqué dans la pile RDMA du noyau ne se détruit pas : l'agent répond en échec. Le ramassage le comptait pourtant comme détruit et l'aurait annoncé toutes les dix minutes. Il ne compte plus que les destructions réelles, signale UNE fois les conteneurs indestructibles (seul un redémarrage du nœud les libère) et ne les retente plus tant qu'ils sont là."
     ],

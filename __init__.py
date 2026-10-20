@@ -164,6 +164,26 @@ def _rdma_addr_for_node(node_id):
     return ifs[0]["addr"] if ifs else None
 
 
+def _missing_path(link):
+    """Raison pour laquelle un des deux bouts du lien n'a plus d'interface RDMA utilisable, ou None.
+
+    Sans ce contrôle, un lien dont l'interface a disparu (carte renommée par un ajout matériel,
+    rôle retiré) était relancé à chaque passe : conteneurs recréés, échec « Failed to query
+    interfaces », et ainsi de suite — 110 relances en deux heures sur dell-1 le 2026-10-20, alors
+    que ce va-et-vient est précisément ce qui avait planté le noyau de r620-1. On attend que
+    l'interface revienne (cf. app/iface_identity.py, qui la répare ou alerte)."""
+    from app import iface_identity
+    ini, tgt = _addrs_for_link(link)
+    for node_id, addr in ((link.get("src_node_id"), ini), (link.get("dst_node_id"), tgt)):
+        ifs = {i["addr"]: i["ifname"] for i in _rdma_ifaces(node_id)}
+        nom = (db_get_node(node_id) or {}).get("name") or "nœud %s" % node_id
+        if addr not in ifs:
+            return "adresse %s plus déclarée en RDMA sur %s" % (addr or "?", nom)
+        if iface_identity.is_missing(node_id, ifs[addr]):
+            return "interface %s introuvable sur %s" % (ifs[addr], nom)
+    return None
+
+
 def _addrs_for_link(link):
     """(ini_addr, tgt_addr) d'un lien : les adresses figées à la création si elles sont là, sinon
     repli sur la première interface de chaque nœud (liens d'avant la migration)."""
@@ -1714,6 +1734,12 @@ def verifier_liens():
             # retour du nœud : ce tour de réconciliation le reverra `up` et enchaînera.
             _dst_n = db_get_node(l.get("dst_node_id"))
             if any(str((n or {}).get("status") or "").lower() == "down" for n in (src_node, _dst_n)):
+                continue
+            _absent = _missing_path(l)
+            if _absent:
+                _note = "en attente de l'interface RDMA : %s" % _absent
+                if l.get("notes") != _note:
+                    db_update_rdma_link(lid, notes=_note)
                 continue
             _source_la = _source_vivante(src_node, flow, l.get("kind"))
             if _stall_episode.get(lid, 0) > _STALL_MAX_REETABLIR:
