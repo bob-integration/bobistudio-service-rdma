@@ -164,6 +164,9 @@ def _rdma_addr_for_node(node_id):
     return ifs[0]["addr"] if ifs else None
 
 
+_IFACE_WAIT_NOTE = "en attente de l'interface RDMA : "
+
+
 def _missing_path(link):
     """Raison pour laquelle un des deux bouts du lien n'a plus d'interface RDMA utilisable, ou None.
 
@@ -1737,10 +1740,14 @@ def verifier_liens():
                 continue
             _absent = _missing_path(l)
             if _absent:
-                _note = "en attente de l'interface RDMA : %s" % _absent
+                _note = _IFACE_WAIT_NOTE + _absent
                 if l.get("notes") != _note:
                     db_update_rdma_link(lid, notes=_note)
                 continue
+            if (l.get("notes") or "").startswith(_IFACE_WAIT_NOTE):
+                # L'interface est revenue : la note ne doit pas survivre à sa cause (un lien dont
+                # la source est par ailleurs absente resterait sinon « en attente de l'interface »).
+                db_update_rdma_link(lid, notes="")
             _source_la = _source_vivante(src_node, flow, l.get("kind"))
             if _stall_episode.get(lid, 0) > _STALL_MAX_REETABLIR:
                 # Blocage AVÉRÉ (cf. contrôle (a ter)) : la source produit, le réplica ne bouge pas,
