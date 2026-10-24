@@ -556,6 +556,26 @@ def _replica_flow_def(node, uuid):
 _MXL_UNDEFINED_INDEX = (1 << 64) - 1
 
 
+def reetablir_utile(source_vivante, replique_vide):
+    """Ré-établir ce lien peut-il encore servir à quelque chose ? — fonction PURE, donc testable.
+
+    Deux faits suffisent à trancher, et le second est celui qui manquait :
+
+      • la source est-elle vivante ? sans elle, rien à répliquer ;
+      • a-t-on DÉJÀ constaté une réplique présente mais jamais écrite ? dans ce cas le
+        ré-établissement a été essayé et ne répare pas — seul un redémarrage du récepteur le
+        fait. Relancer quand même, c'est fermer une liaison RDMA toutes les deux minutes
+        (`cm_destroy_id`) pour rien, et c'est ce qui alimente le gel en état D des R620.
+
+    Mesuré le 2026-10-24 : le correctif qui posait l'état terminal ne suffisait PAS. La branche
+    de réconciliation, qui ne regarde que « statut error + source disponible », relançait
+    l'établissement 60 s plus tard — la rotation de #4083 est passée de 78 s à 120 s, pas à zéro.
+    Les ALERTES, elles, s'étaient bien taries (anti-rebond), ce qui donnait l'illusion du
+    contraire : une cadence de lignes n'est pas une cadence d'événements.
+    """
+    return bool(source_vivante) and not replique_vide
+
+
 def verdict_replique(src_head, dst_head, replique_presente):
     """Que conclure d'un couple de têtes (source, réplique) ? — fonction PURE, donc testable.
 
@@ -988,6 +1008,8 @@ _cadence = {}               # link_id -> (grains/s observés sur la SOURCE, mono
 _stall_episode = {}         # link_id -> nb de ré-établissements déjà tentés pour le blocage EN COURS
 _PROGRESS_CHECK_INTERVAL_S = 20  # écart min entre deux relevés (à 50 fps, 20 s = 1000 grains attendus)
 _STALL_MAX_REETABLIR = 1    # au-delà, ré-établir ne sert plus à rien : on laisse le lien en 'error'
+_replique_vide = {}         # link_id -> instant du constat « réplique présente mais jamais écrite »
+
 _generation = {}            # link_id -> monotone du 1er relevé « têtes source/réplique divergentes »
 # Écart entre la tête de la source et celle de la réplique au-delà duquel elles ne décrivent plus le
 # même flux. Les index de grain MXL sont NORMATIVEMENT dérivés du temps (grille TAI) : deux vues du
@@ -1177,6 +1199,7 @@ def _gen_watch_once():
         _generation.pop(lid, None)
         _progres.pop(lid, None)
         _stall_episode.pop(lid, None)
+        _replique_vide.pop(lid, None)
         _dst_absent.pop(lid, None)
         _gen_ident.pop(lid, None)
         _launch_etablir(lid)
@@ -1635,6 +1658,7 @@ def arreter_replication(link_id):
     # ça, un id réattribué à un lien neuf hériterait de l'état du précédent (blocage fantôme).
     _progres.pop(link_id, None)
     _stall_episode.pop(link_id, None)
+    _replique_vide.pop(link_id, None)
     _reconcile_ts.pop(link_id, None)
     _gen_forget(link_id)
     return True
@@ -1769,7 +1793,7 @@ def verifier_liens():
                 decable_flow_on_node(flow, l.get("dst_node_id"))
             except Exception:
                 pass
-            _progres.pop(lid, None); _stall_episode.pop(lid, None)
+            _progres.pop(lid, None); _stall_episode.pop(lid, None); _replique_vide.pop(lid, None)
             arreter_replication(lid)
             continue
 
@@ -1809,6 +1833,13 @@ def verifier_liens():
                 # NOUVELLE donne — peut-être justement la correction du défaut. On referme
                 # l'épisode et on laisse la reprise normale retenter à son retour.
                 _stall_episode.pop(lid, None)
+            if not reetablir_utile(_source_la, lid in _replique_vide):
+                if _source_la:
+                    # Réplique vide CONSTATÉE : le lien reste en 'error', visible et documenté,
+                    # sans relance. Le constat tombe de lui-même quand la source disparaît
+                    # (ci-dessous) ou quand le flux est recréé — c'est alors une autre donne.
+                    continue
+                _replique_vide.pop(lid, None)
             if _source_la:
                 db_update_rdma_link(lid, status="pending", notes="source disponible : ré-établissement…")
                 db_add_alert(f"Lien RDMA #{lid} ({flow}) : source disponible, "
@@ -1891,6 +1922,10 @@ def verifier_liens():
         if _vu is None or now - _vu[0] >= _PROGRESS_CHECK_INTERVAL_S:
             _src_head = _flow_head(src_node, _uuid)
             _dst_head = _flow_head(_dst_node, _uuid)
+            if _dst_head is not None:
+                # La réplique a une tête : elle n'est plus « jamais écrite ». Le constat ne doit
+                # pas survivre à sa cause, sinon le lien deviendrait inréparable pour toujours.
+                _replique_vide.pop(lid, None)
             # (a quater) SOURCE MORTE alors que les conteneurs, eux, tournent toujours.
             #
             # Le contrôle de liveness plus haut ne voit que les conteneurs de réplication : tant
@@ -1954,6 +1989,7 @@ def verifier_liens():
                             lid, status="error",
                             notes="réplique présente mais JAMAIS écrite (tête à 0) — récepteur sur "
                                   "un inode délié ; le ré-établissement ne répare pas ce cas")
+                        _replique_vide[lid] = now
                         db_add_alert(f"Lien RDMA #{lid} ({flow}) : la réplique existe sur "
                                      f"{_nom_dst} mais n'a JAMAIS reçu de grain (tête à 0) — le "
                                      f"récepteur écrit dans un fichier délié. IRRÉPARABLE par "
@@ -1990,6 +2026,7 @@ def verifier_liens():
                 if _src_absent.get(lid):
                     _src_absent.pop(lid, None)
                     _stall_episode.pop(lid, None)
+                    _replique_vide.pop(lid, None)
                     db_update_rdma_link(lid, status="waiting",
                                         notes="flux source absent du nœud source (producteur "
                                               "arrêté ou reconfiguré) — en attente de son retour")
