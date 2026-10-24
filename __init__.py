@@ -494,6 +494,19 @@ def _sync_batch_voulu():
         return 0
 
 
+def etablissement_concluant(etat_recepteur):
+    """Un établissement peut-il se déclarer « établi » ? — fonction PURE, donc testable.
+
+    Seul un récepteur qui TOURNE vaut rétablissement. Un rétablissement qui ne relance pas le
+    récepteur ne répare rien : celui-ci garde son mapping sur un inode délié, continue d'écrire
+    dans le vide, la réplique reste VIDE et le cycle recommence — ~850 fois par jour sur r620-2,
+    autant de fermetures RDMA qui alimentent le gel en état D.
+
+    Tout ce qui n'est pas « running » (absent, exited, created, restarting, sonde muette) est un
+    NON : on échoue en le disant plutôt que d'annoncer un succès qui n'a pas eu lieu."""
+    return etat_recepteur == "running"
+
+
 def _target_info_desync(link_id, src_node, dst_node):
     """Vrai si l'initiator utilise un target-info qui n'est plus celui publié par le target.
 
@@ -1536,6 +1549,19 @@ def _etablir_verrouille(link_id):
         # tools/bancs/rdma_tranche/. Ce qui reste VRAI et n'a rien de propre au RDMA : un index
         # SAUTÉ par un producteur en retard laisse dans sa case l'image d'un tour d'anneau plus tôt
         # (10 grains) — cf. MXL_GRAIN_FLAG_INVALID, filtré côté lecteur dans bobimxl.
+        # ★★ ON NE SE DÉCLARE « ÉTABLI » QUE SI LE RÉCEPTEUR TOURNE VRAIMENT (2026-10-24).
+        # Un rétablissement qui ne relance pas le récepteur ne répare rien : celui-ci garde son
+        # mapping sur un inode délié et continue d'écrire dans le vide, donc la réplique reste
+        # VIDE et le cycle recommence. Mesuré sur r620-2 : `rdma-tgt-4083` affichait encore
+        # `StartedAt=09:25:44Z` après ~850 « établi », alors que ce chemin est censé détruire puis
+        # recréer la cible à chaque passage. Cette contradiction n'est pas élucidée — raison de
+        # plus pour VÉRIFIER au lieu d'affirmer : le nom a été libéré et son absence constatée
+        # juste avant (`_liberer_nom`), donc un conteneur qui tourne ici est forcément NEUF.
+        # Si ce n'est pas le cas, on échoue en le DISANT plutôt que d'annoncer un succès.
+        _etat_tgt = (node_driver.container_status(dst_node, _tgt_name(link_id)) or {}).get("status")
+        if not etablissement_concluant(_etat_tgt):
+            return _fail(f"récepteur {_tgt_name(link_id)} non démarré après établissement "
+                         f"(état « {_etat_tgt or 'inconnu'} ») — rien n'a été rétabli")
         db_add_alert(f"Lien RDMA #{link_id} établi : {flow} ({src_node.get('name') or src_node.get('host')}"
                      f" → {dst_node.get('name') or dst_node.get('host')}, {prov}:{port})", "info", kind="net")
     except Exception as e:  # noqa: BLE001 — remonté en alerte, jamais d'exception au thread
