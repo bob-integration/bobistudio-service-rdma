@@ -543,6 +543,29 @@ def _replica_flow_def(node, uuid):
 _MXL_UNDEFINED_INDEX = (1 << 64) - 1
 
 
+def verdict_replique(src_head, dst_head, replique_presente):
+    """Que conclure d'un couple de têtes (source, réplique) ? — fonction PURE, donc testable.
+
+    `_flow_head` rend `None` pour DEUX faits que ce module confondait : « le flux n'est pas là »
+    et « il est là mais n'a jamais reçu de grain » (headIndex == 0, cf. le garde-fou de
+    `_flow_head`). Les deux appelaient « a DISPARU » et un ré-établissement — or ce dernier ne
+    répare QUE le premier. Mesuré le 2026-10-24 sur r620-2 : réplique présente et figée depuis sa
+    création, `rdma-tgt-4083` à restarts=0 après ~850 ré-établissements sans effet.
+
+    `replique_presente` vient de `_replica_flow_def` : True / False / **None = question non
+    posée**. Rendus :
+      • "normal"      — rien à conclure ici (la réplique a une tête, ou la source n'en a pas) ;
+      • "indetermine" — la sonde de présence a échoué : on n'affirme RIEN ;
+      • "vide"        — présente, jamais écrite → irréparable par ré-établissement ;
+      • "absente"     — réellement disparue → ré-établissement légitime.
+    """
+    if src_head is None or dst_head is not None:
+        return "normal"
+    if replique_presente is None:
+        return "indetermine"
+    return "vide" if replique_presente else "absente"
+
+
 # Au-delà de ce silence du producteur, la source est considérée MORTE (même seuil que
 # bobimxl.Reader.STALE_MS_DEFAULT : ~250 trames à 50 Hz, aucune source vivante n'est plausible).
 _SOURCE_STALE_MS = 5000.0
@@ -1879,11 +1902,43 @@ def verifier_liens():
                 if _dst_absent.get(lid):
                     _dst_absent.pop(lid, None)
                     _progres.pop(lid, None)
+                    _nom_dst = (_dst_node or {}).get("name") or "?"
+                    # ★★ VIDE ≠ ABSENT (2026-10-24). `_flow_head` rend None pour DEUX faits que
+                    # rien ne distinguait ici : le flux n'est pas là, ou il est là et n'a JAMAIS
+                    # reçu de grain (headIndex == 0). Mesuré sur r620-2 : répertoire présent aux
+                    # 84 relevés d'une sonde à 5 s, créé à 10h46 et inchangé, `lastWriteTime`
+                    # FIGÉ à son instant de création — une réplique vide, pas disparue. On
+                    # annonçait pourtant « a DISPARU » et on ré-établissait, 850 fois par jour.
+                    # Une alarme ne doit pas affirmer plus que ce que sa sonde mesure.
+                    _presente, _ = _replica_flow_def(_dst_node, _uuid)
+                    _verdict = verdict_replique(_src_head, _dst_head, _presente)
+                    if _verdict == "indetermine":
+                        # Sonde en échec : ni « absent » ni « vide ». On ne conclut RIEN et on
+                        # laisse le relevé suivant trancher (le repli historique de ce module).
+                        continue
+                    if _verdict == "vide":
+                        # ★ RÉPLIQUE PRÉSENTE MAIS JAMAIS ÉCRITE — le ré-établissement n'y peut
+                        # RIEN, et c'est mesuré : `rdma-tgt-<lid>` affichait restarts=0 après
+                        # ~850 « ré-établissements ». Le récepteur tient son mapping sur un inode
+                        # délié (le répertoire a été recréé sous lui) et écrit dans le vide ; seul
+                        # un redémarrage de CE conteneur le rattache. On le DIT au lieu de relancer
+                        # une réparation qui n'en est pas une : chaque cycle ferme une liaison RDMA
+                        # (`cm_destroy_id`), ce qui sur les R620 alimente le gel en état D.
+                        db_update_rdma_link(
+                            lid, status="error",
+                            notes="réplique présente mais JAMAIS écrite (tête à 0) — récepteur sur "
+                                  "un inode délié ; le ré-établissement ne répare pas ce cas")
+                        db_add_alert(f"Lien RDMA #{lid} ({flow}) : la réplique existe sur "
+                                     f"{_nom_dst} mais n'a JAMAIS reçu de grain (tête à 0) — le "
+                                     f"récepteur écrit dans un fichier délié. IRRÉPARABLE par "
+                                     f"ré-établissement : redémarrer le conteneur "
+                                     f"{_tgt_name(lid)} sur {_nom_dst}.", "error", kind="net")
+                        continue
                     db_update_rdma_link(lid, status="error",
                                         notes="réplique absente du nœud destination alors que la "
                                               "source produit — ré-établissement")
                     db_add_alert(f"Lien RDMA #{lid} ({flow}) : le flux répliqué a DISPARU de "
-                                 f"{(_dst_node or {}).get('name') or '?'} alors que sa source "
+                                 f"{_nom_dst} alors que sa source "
                                  f"produit toujours — les consommateurs de ce nœud n'ont plus "
                                  f"d'image. Ré-établissement.", "error", kind="net")
                     _launch_etablir(lid)
