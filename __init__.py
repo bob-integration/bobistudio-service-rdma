@@ -1810,6 +1810,10 @@ def verifier_liens():
             # retour du nœud : ce tour de réconciliation le reverra `up` et enchaînera.
             _dst_n = db_get_node(l.get("dst_node_id"))
             if any(str((n or {}).get("status") or "").lower() == "down" for n in (src_node, _dst_n)):
+                # ★ Le constat « réplique vide » décrit un RÉCEPTEUR qui tient un mapping sur un
+                # inode délié. Si son nœud est tombé, ce processus n'existe plus : le constat perd
+                # sa cause et doit tomber avec lui, sinon le lien ne retentera jamais au retour.
+                _replique_vide.pop(lid, None)
                 continue
             _absent = _missing_path(l)
             if _absent:
@@ -1833,6 +1837,16 @@ def verifier_liens():
                 # NOUVELLE donne — peut-être justement la correction du défaut. On referme
                 # l'épisode et on laisse la reprise normale retenter à son retour.
                 _stall_episode.pop(lid, None)
+            if lid in _replique_vide:
+                # ⚠ Ne JAMAIS refuser une relance sur un constat qu'on n'a pas revérifié. Le
+                # redémarrage d'un nœud de destination efface la réplique ET le processus qui la
+                # tenait ; si l'on ne repasse pas voir, le lien reste en 'error' pour toujours
+                # alors que le ré-établissement marcherait. La sonde de présence rend None quand
+                # la question n'a pas pu être posée : dans ce cas on NE CONCLUT RIEN et on garde
+                # le constat, plutôt que de l'effacer sur une mesure manquée.
+                _encore, _ = _replica_flow_def(_dst_n, _bobimxl().flow_id(flow))
+                if _encore is False:
+                    _replique_vide.pop(lid, None)
             if not reetablir_utile(_source_la, lid in _replique_vide):
                 if _source_la:
                     # Réplique vide CONSTATÉE : le lien reste en 'error', visible et documenté,
