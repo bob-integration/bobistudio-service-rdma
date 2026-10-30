@@ -3074,6 +3074,22 @@ _FRAICHEUR_CONSECUTIFS = 2
 _fraicheur_ts = [0.0]
 _fraicheur_stale = {}        # (node_id, shm) → nombre de relevés périmés consécutifs
 _fraicheur_alerte = {}       # (node_id, shm) → alerte déjà émise (pour n'alerter qu'aux TRANSITIONS)
+_fraicheur_mesure = {}       # (node_id, shm) → (âge_ms, instant monotonic du relevé)
+
+
+def age_ecriture_flux(node_id, shm, depuis=None):
+    """Âge (ms) de la dernière écriture de `shm` sur le nœud `node_id`, tel que le dernier relevé
+    périodique l'a mesuré — ou None si ce flux n'a pas été relevé (pas lu, pas vidéo, nœud muet),
+    ou si le relevé est ANTÉRIEUR à `depuis` (instant `time.monotonic()`).
+
+    Pour les alertes de lecteur (`app/metrics.py`) : « figée alors que sa source avance » ne se dit
+    que si c'est le FLUX qui avance, pas seulement son conteneur producteur. Un decklink_io à cinq
+    entrées dont une a perdu son signal avance, et son flux sans signal non (Z8, 29/10). `depuis`
+    évite de croire vivant un flux sur la foi d'un relevé fait avant qu'il ne se fige."""
+    m = _fraicheur_mesure.get((node_id, shm))
+    if m is None or (depuis is not None and m[1] < depuis):
+        return None
+    return m[0]
 
 
 def verifier_fraicheur_flux(dry_run=False):
@@ -3166,6 +3182,7 @@ def verifier_fraicheur_flux(dry_run=False):
             if not shm:
                 continue
             cle = (nid, shm)
+            _fraicheur_mesure[cle] = (age, time.monotonic())
             if age < _SOURCE_STALE_MS:
                 # Redevenu frais : on désarme, et on signale la RÉSOLUTION si on avait alerté.
                 _fraicheur_stale.pop(cle, None)
@@ -3196,6 +3213,8 @@ def verifier_fraicheur_flux(dry_run=False):
         _fraicheur_stale.pop(cle, None)
     for cle in [k for k in _fraicheur_alerte if k not in vivantes]:
         _fraicheur_alerte.pop(cle, None)
+    for cle in [k for k in _fraicheur_mesure if k not in vivantes]:
+        _fraicheur_mesure.pop(cle, None)
     return perimes
 
 
