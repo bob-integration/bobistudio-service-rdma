@@ -1,6 +1,7 @@
 {
   "id": "rdma",
   "label": "RDMA",
+  "help": {"category": "transport"},
   "nav_tab": "rdma",
   "tab_template": "rdma/settings_tab.html",
   "settings_keys": {
