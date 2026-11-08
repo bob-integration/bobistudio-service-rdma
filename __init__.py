@@ -46,6 +46,7 @@ from app.database import (db_get_container, db_get_node, db_get_nodes, db_get_no
 from app import node_driver
 from app import monitor as _monitor
 from app import settings as _settings
+from app import core_pool as _core_pool
 
 log = logging.getLogger(__name__)
 
@@ -851,6 +852,15 @@ def _fabrics_spec(name, image, node, argv, devices):
         # diagnostiquer une boucle d'erreur tout en rendant la saturation du disque impossible.
         # Le plafond vaut par conteneur, donc il tient aussi quand la réconciliation en crée dix.
         "log": {"driver": "json-file", "opts": {"max-size": "20m", "max-file": "3"}},
+        # BORNÉ AU POOL PARTAGÉ, hors des cœurs dédiés et de l'empreinte du moteur 2110. Sans ce
+        # cpuset le conteneur naît libre de courir PARTOUT : mesuré sur dl360-1 le 2026-11-07,
+        # huit conteneurs de réplication sans cpuset pendant que la console audio #1323 manquait
+        # 19 blocs de 1 ms en dix minutes sur son cœur « dédié ». La réplication n'a aucun besoin
+        # de ces cœurs-là, et rien ne l'en écartait. "" (nœud sans pool) → clé absente, donc
+        # comportement d'avant. La borne est RECALCULÉE à chaque création : un lien recréé après
+        # une nouvelle réservation suit le pool, il ne garde pas celui de son prédécesseur.
+        **({"resources": {"cpuset": _cpuset}}
+           if (_cpuset := _core_pool.cpuset_auxiliaire(node.get("id"))) else {}),
     }
 
 
