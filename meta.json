@@ -1,7 +1,10 @@
 {
-  "version": "0.16.5",
+  "version": "0.16.6",
   "published_at": "2026-10-20",
   "changes": {
+    "Version minimale du cœur déclarée (0.16.6)": [
+      "Le manifeste déclare `requires.core_min` = 0.9.11 : l'orchestrateur refuse de l'installer sur un cœur plus ancien et le dit. Valeur = le cœur avec lequel le code actuel a été fait ; le service tourne DANS l'orchestrateur et importe `app.*`."
+    ],
     "La note « en attente de l'interface » disparaît avec sa cause (0.16.5)": [
       "Quand l'interface RDMA revient, la note « en attente de l'interface RDMA » d'un lien est effacée. Elle restait sinon affichée sur un lien qui attend par ailleurs sa source (vu le 2026-10-20 sur deux liens audio de dell-1)."
     ],
