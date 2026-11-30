@@ -34,6 +34,70 @@
       "label": "Débit supposé d'un flux de format inconnu (Gb/s)",
       "help": "Sert UNIQUEMENT à répartir les liens entre les chemins quand un nœud porte plusieurs interfaces RDMA. Un lien est créé AVANT que le format de sa source soit lu : l'allocateur travaille alors à l'aveugle et retient cette valeur, puis se recale au ré-établissement suivant. Mieux vaut surestimer (on étale) que sous-estimer (on entasse). Repère : un 1080p50 4:2:2 pèse ~1,7 Gb/s en 8 bits, ~2,1 Gb/s en 10 bits."
     },
+    "rdma_path_max_load_pct": {
+      "type": "int",
+      "default": 85,
+      "label": "Plafond de charge par chemin (%)",
+      "help": "Un nouveau lien n'est posé que si le chemin reste sous ce pourcentage de son débit. Au-delà d'environ 90 %, des grains vidéo sautent sans erreur côté switch (mesuré au Media Technology Summit, 11/2026). 0 = aucun plafond (alerte au-delà de 100 % seulement)."
+    },
+    "rdma_transport": {
+      "type": "select",
+      "default": "containers",
+      "options": [
+        "containers",
+        "daemon"
+      ],
+      "label": "Transport de la réplication",
+      "help": "containers = deux conteneurs mxl-fabrics-demo par lien (comportement historique). daemon = un démon bobi-rdmad par nœud et par interface RDMA, qui espace les connexions et déconnexions (rafales qui figent les nœuds bnxt_re, docs/reference/RDMA.md §5). L'image du nœud doit porter /usr/local/bin/bobi-rdmad."
+    },
+    "rdma_daemon_pace_ms": {
+      "type": "int",
+      "default": 200,
+      "label": "Écart entre deux opérations de connexion (ms)",
+      "help": "Transport daemon : écart minimal entre deux connexions ou déconnexions RDMA d'un même démon. Lu à la création du démon."
+    },
+    "rdma_audio_bundles": {
+      "type": "bool",
+      "default": false,
+      "label": "Audio en paquets",
+      "help": "Transport daemon uniquement : les liens audio prennent des canaux dans quelques flux larges par paire de nœuds au lieu d'un flux RDMA chacun (services/rdma/bundles.py, docs/reference/RDMA.md §5)."
+    },
+    "rdma_audio_bundle_channels": {
+      "type": "select",
+      "default": "32",
+      "options": [
+        "32",
+        "64",
+        "128",
+        "256"
+      ],
+      "label": "Taille d'un paquet (canaux)",
+      "help": "S'applique aux paquets créés ensuite ; un paquet ouvert garde sa taille."
+    },
+    "rdma_audio_batch": {
+      "type": "int",
+      "default": 6,
+      "label": "Lot audio (échantillons)",
+      "help": "Lot de synchronisation des paquets audio, distinct du lot vidéo (mxl_sync_batch). 6 = 0,125 ms à 48 kHz."
+    },
+    "rdma_audio_bundle_spare_pct": {
+      "type": "int",
+      "default": 75,
+      "label": "Ouvrir un paquet d'avance à (%)",
+      "help": "Un paquet de plus s'ouvre quand tous ceux d'une paire de nœuds sont remplis à ce pourcentage. 0 ou 100 = seulement au débordement."
+    },
+    "rdma_audio_bundle_compact_pct": {
+      "type": "int",
+      "default": 25,
+      "label": "Compacter un paquet rempli à moins de (%)",
+      "help": "Un paquet (pas le premier) rempli à ce pourcentage ou moins est vidé dans les autres, sans coupure (écriture aux deux places le temps de basculer), puis fermé après le délai. 0 = jamais."
+    },
+    "rdma_audio_bundle_close_s": {
+      "type": "int",
+      "default": 600,
+      "label": "Fermer un paquet vide après (s)",
+      "help": "Un paquet resté vide aussi longtemps est fermé, sauf le premier d'une paire qui a encore des liens audio."
+    },
     "rdma_stats_interval_s": {
       "type": "int",
       "default": 10,
@@ -53,7 +117,7 @@
       "help": "Nombre d'erreurs supplémentaires entre deux relevés au-delà duquel une alerte est levée."
     }
   },
-  "version": "0.16.6",
+  "version": "0.16.8",
   "requires": {"core_min": "0.9.11"},
   "order": 4,
   "description": "Réplication de flux MXL inter-nœuds via mxl-fabrics (MXL v1.1, libfabric / RoCEv2). Un flux produit sur un nœud est répliqué dans le domaine MXL d'un autre nœud par RDMA, sans aller-retour ST 2110."

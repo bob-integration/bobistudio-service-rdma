@@ -1,7 +1,16 @@
 {
-  "version": "0.16.6",
-  "published_at": "2026-10-20",
+  "version": "0.16.8",
+  "published_at": "2026-11-28",
   "changes": {
+    "Second transport : un démon bobi-rdmad par interface RDMA (0.16.8)": [
+      "Réglage rdma_transport : « containers » (défaut, deux conteneurs mxl-fabrics-demo par lien, inchangé) ou « daemon » (un démon bobi-rdmad par nœud et par interface RDMA, piloté par son socket de contrôle). Le démon espace les connexions et déconnexions (rdma_daemon_pace_ms, 200 ms) : ce sont leurs rafales qui figent les nœuds bnxt_re (docs/reference/RDMA.md §5). Retirer un lien ne détruit jamais le démon, et passer au démon ne recrée aucun lien d'un coup : chaque lien bascule à son prochain ré-établissement.",
+      "En mode démon, une source audio ou ANC morte est enfin vue : le démon date chaque lot reçu, là où seule la présence du flux était testée.",
+      "Audio en paquets (rdma_audio_bundles, désactivé par défaut) : en mode démon, les liens audio prennent des canaux dans quelques flux larges par paire de nœuds (32 canaux par défaut, 32 à 256) au lieu d'un flux RDMA chacun ; un paquet plein en ouvre un second, et le compactage déplace les canaux sans coupure (docs/reference/RDMA.md §6)."
+    ],
+    "Plafond de charge par chemin, et carte partagée avec le 2110 signalée (0.16.7)": [
+      "Un lien RDMA n'est posé que si son chemin reste sous 85 % de son débit (réglage rdma_path_max_load_pct, 0 = pas de plafond). Le chemin le moins chargé qui tient encore sous le plafond est choisi. Si aucun ne tient, le lien est refusé avec les chiffres. Avant, l'allocateur alertait au-delà de 100 % et posait le lien quand même.",
+      "L'état d'un nœud signale un port RDMA posé sur la même carte qu'un port ST 2110 : cartes séparées, sinon qualité de service obligatoire sur le switch (docs/reference/RDMA.md)."
+    ],
     "Version minimale du cœur déclarée (0.16.6)": [
       "Le manifeste déclare `requires.core_min` = 0.9.11 : l'orchestrateur refuse de l'installer sur un cœur plus ancien et le dit. Valeur = le cœur avec lequel le code actuel a été fait ; le service tourne DANS l'orchestrateur et importe `app.*`."
     ],

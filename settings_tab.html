@@ -33,8 +33,90 @@
                        title="{{ _('settings.rdma.default_flow_gbps_help') }}"
                        onchange="rdmaSaveSetting('rdma_default_flow_gbps', parseFloat(this.value)||2.5)">
             </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.path_max_load_pct') }}</label><br>
+                <input type="number" id="rdma_path_max_load_pct" min="0" max="100" step="1" style="width:120px"
+                       title="{{ _('service.rdma.path_max_load_pct_help') }}"
+                       onchange="rdmaSaveSetting('rdma_path_max_load_pct', Math.max(0, Math.min(100, parseInt(this.value, 10))) || 0)">
+            </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.transport') }}</label><br>
+                <select id="rdma_transport" title="{{ _('service.rdma.transport_help') }}"
+                        onchange="rdmaSaveSetting('rdma_transport', this.value)">
+                    <option value="containers">{{ _('service.rdma.transport_containers') }}</option>
+                    <option value="daemon">{{ _('service.rdma.transport_daemon') }}</option>
+                </select>
+            </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.daemon_pace_ms') }}</label><br>
+                <input type="number" id="rdma_daemon_pace_ms" min="0" max="10000" step="10" style="width:120px"
+                       title="{{ _('service.rdma.daemon_pace_ms_help') }}"
+                       onchange="rdmaSaveSetting('rdma_daemon_pace_ms', Math.max(0, Math.min(10000, parseInt(this.value, 10))) || 0)">
+            </div>
         </div>
         <div class="meta" style="margin-top:var(--space-2)">{{ _('settings.rdma.default_flow_gbps_help') }}</div>
+    </div>
+
+    <!-- ─── Audio en paquets (transport démon) ─────────────────────────────── -->
+    <!-- Réglage à coût : choix nommés par ce qu'ils font, « quand s'en servir » et « ce que ça
+         implique » sous chacun (mémoire reglage-a-cout-dans-un-menu-explique). -->
+    <h2>{{ _('service.rdma.bundle.title') }}</h2>
+    <div class="form">
+        <div class="meta" style="margin-bottom:var(--space-3)">{{ _('service.rdma.bundle.intro') }}</div>
+        <fieldset style="border:0;padding:0;margin:0">
+            <label class="toggle-inline" style="align-items:flex-start">
+                <input type="radio" name="rdma_audio_bundles" value="0"
+                       onchange="rdmaSaveSetting('rdma_audio_bundles', false)">
+                <span><b>{{ _('service.rdma.bundle.mode_off') }}</b><br>
+                <span class="meta">{{ _('service.rdma.bundle.mode_off_help') }}</span></span>
+            </label>
+            <label class="toggle-inline" style="align-items:flex-start;margin-top:var(--space-2)">
+                <input type="radio" name="rdma_audio_bundles" value="1"
+                       onchange="rdmaSaveSetting('rdma_audio_bundles', true)">
+                <span><b>{{ _('service.rdma.bundle.mode_on') }}</b><br>
+                <span class="meta">{{ _('service.rdma.bundle.mode_on_help') }}</span></span>
+            </label>
+        </fieldset>
+        <h3 style="margin-top:var(--space-4)">{{ _('service.rdma.bundle.size') }}</h3>
+        <div class="meta" style="margin-bottom:var(--space-2)">{{ _('service.rdma.bundle.size_help') }}</div>
+        <fieldset style="border:0;padding:0;margin:0">
+            {% for n in (32, 64, 128, 256) %}
+            <label class="toggle-inline" style="align-items:flex-start;margin-top:var(--space-2)">
+                <input type="radio" name="rdma_audio_bundle_channels" value="{{ n }}"
+                       onchange="rdmaSaveSetting('rdma_audio_bundle_channels', {{ n }})">
+                <span><b>{{ _('service.rdma.bundle.size_' ~ n) }}</b><br>
+                <span class="meta">{{ _('service.rdma.bundle.size_' ~ n ~ '_help') }}</span></span>
+            </label>
+            {% endfor %}
+        </fieldset>
+        <div style="display:flex;gap:var(--space-4);margin-top:var(--space-4);flex-wrap:wrap">
+            <div>
+                <label class="meta">{{ _('service.rdma.bundle.batch') }}</label><br>
+                <input type="number" id="rdma_audio_batch" min="1" max="480" step="1" style="width:120px"
+                       title="{{ _('service.rdma.bundle.batch_help') }}"
+                       onchange="rdmaSaveSetting('rdma_audio_batch', Math.max(1, Math.min(480, parseInt(this.value, 10))) || 6)">
+            </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.bundle.spare_pct') }}</label><br>
+                <input type="number" id="rdma_audio_bundle_spare_pct" min="0" max="100" step="5" style="width:120px"
+                       title="{{ _('service.rdma.bundle.spare_pct_help') }}"
+                       onchange="rdmaSaveSetting('rdma_audio_bundle_spare_pct', Math.max(0, Math.min(100, parseInt(this.value, 10))) || 0)">
+            </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.bundle.compact_pct') }}</label><br>
+                <input type="number" id="rdma_audio_bundle_compact_pct" min="0" max="100" step="5" style="width:120px"
+                       title="{{ _('service.rdma.bundle.compact_pct_help') }}"
+                       onchange="rdmaSaveSetting('rdma_audio_bundle_compact_pct', Math.max(0, Math.min(100, parseInt(this.value, 10))) || 0)">
+            </div>
+            <div>
+                <label class="meta">{{ _('service.rdma.bundle.close_s') }}</label><br>
+                <input type="number" id="rdma_audio_bundle_close_s" min="0" max="604800" step="60" style="width:120px"
+                       title="{{ _('service.rdma.bundle.close_s_help') }}"
+                       onchange="rdmaSaveSetting('rdma_audio_bundle_close_s', Math.max(0, parseInt(this.value, 10)) || 0)">
+            </div>
+        </div>
+        <div class="meta" style="margin-top:var(--space-2)">{{ _('service.rdma.bundle.batch_help') }}</div>
+        <div class="meta" style="margin-top:var(--space-1)">{{ _('service.rdma.bundle.compact_pct_help') }}</div>
     </div>
 
     <!-- ─── Liens ─────────────────────────────────────────────────────────── -->
@@ -142,6 +224,24 @@ async function rafraichirRdma() {
             if (pv && s.rdma_default_provider) pv.value = s.rdma_default_provider;
             const fg = document.getElementById('rdma_default_flow_gbps');
             if (fg) fg.value = s.rdma_default_flow_gbps ?? 2.5;
+            const pm = document.getElementById('rdma_path_max_load_pct');
+            if (pm) pm.value = s.rdma_path_max_load_pct ?? 85;
+            const tr = document.getElementById('rdma_transport');
+            if (tr) tr.value = (s.rdma_transport === 'daemon') ? 'daemon' : 'containers';
+            const pc = document.getElementById('rdma_daemon_pace_ms');
+            if (pc) pc.value = s.rdma_daemon_pace_ms ?? 200;
+            const bon = [true, 1, '1', 'true', 'on'].includes(s.rdma_audio_bundles) ? '1' : '0';
+            document.querySelectorAll('input[name="rdma_audio_bundles"]').forEach(r => { r.checked = (r.value === bon); });
+            const bch = String(s.rdma_audio_bundle_channels ?? 32);
+            document.querySelectorAll('input[name="rdma_audio_bundle_channels"]').forEach(r => { r.checked = (r.value === bch); });
+            const bb = document.getElementById('rdma_audio_batch');
+            if (bb) bb.value = s.rdma_audio_batch ?? 6;
+            const bs = document.getElementById('rdma_audio_bundle_spare_pct');
+            if (bs) bs.value = s.rdma_audio_bundle_spare_pct ?? 75;
+            const bk = document.getElementById('rdma_audio_bundle_compact_pct');
+            if (bk) bk.value = s.rdma_audio_bundle_compact_pct ?? 25;
+            const bc = document.getElementById('rdma_audio_bundle_close_s');
+            if (bc) bc.value = s.rdma_audio_bundle_close_s ?? 600;
         }
         // ⚠ ORDRE SIGNIFIANT : `_rdmaNodes` alimente la traduction id → nom de nœud, utilisée par le
         // rendu des liens ET des chemins. Le peupler APRÈS eux laissait la table vide au moment où

@@ -108,6 +108,17 @@ def _default_provider():
     return _settings.get("rdma_default_provider") or "verbs"
 
 
+def _transport():
+    """`containers` (default: two mxl-fabrics-demo containers per link) or `daemon` (one
+    bobi-rdmad per node and RDMA interface, services/rdma/daemon.py). Anything else = default."""
+    return "daemon" if str(_settings.get("rdma_transport") or "").strip() == "daemon" else "containers"
+
+
+def _daemon():
+    from . import daemon
+    return daemon
+
+
 # ─── bobimxl (builders PURS) ──────────────────────────────────────────────────
 def _bobimxl():
     """Importe bobimxl (script_templates/) à la demande. On n'appelle QUE des fonctions pures
@@ -138,6 +149,38 @@ def _rdma_ifaces(node_id):
                     "addr": cidr.split("/")[0].strip(),
                     "subnet": _subnet_key(cidr),
                     "speed_mbps": itf.get("speed_mbps") or 0})
+    return out
+
+
+def _pci_card(pci):
+    """Card key of a PCI address: domain:bus:device, function dropped (`0000:05:00.1` → `0000:05:00`).
+    Two ports of one card differ only by function (or share it, ConnectX-3). None if unreadable."""
+    p = (pci or "").strip().lower()
+    if not p:
+        return None
+    if p.count(":") == 1:
+        p = "0000:" + p
+    head, _, _fn = p.rpartition(".")
+    return head or None
+
+
+def rdma_shares_card_with_2110(node_id):
+    """RDMA interfaces of a node that sit on the SAME card as a ST 2110 interface:
+    [(rdma_ifname, st2110_ifname)]. Rule (docs/reference/RDMA.md): RDMA and 2110 on separate cards,
+    otherwise QoS (PFC, ECN, DSCP, ETS) is mandatory — measured at the Media Technology Summit
+    (11/2026), 20 % of 2110 background traffic makes MXL grains drop from 7 flows instead of 9.
+    The code cannot see the switch QoS, so a shared card is always reported."""
+    rows = db_get_node_interfaces(node_id)
+    st2110 = [r for r in rows if (r.get("role") or "") == "media2110"]
+    out = []
+    for r in rows:
+        if (r.get("role") or "") != "rdma":
+            continue
+        card = _pci_card(r.get("pci"))
+        for m in st2110:
+            same_if = r.get("ifname") and r.get("ifname") == m.get("ifname")
+            if same_if or (card and card == _pci_card(m.get("pci"))):
+                out.append((r.get("ifname") or "?", m.get("ifname") or "?"))
     return out
 
 
@@ -305,7 +348,25 @@ def _alloc_path(src_node_id, dst_node_id, want_gbps):
         morts = ", ".join("%s (%s↔%s)" % (x["subnet"], x["src"]["ifname"], x["dst"]["ifname"])
                           for x in paths)
         return (None, None, None, "tous les chemins sont hors service : %s" % morts)
-    p = candidats[0]
+    # LOAD CEILING per path (default 85 % of the port rate). Measured at the Media Technology
+    # Summit (11/2026, ConnectX-5 100G, RoCEv2): video grains start dropping around 90 % of link
+    # load, with no error on the switch side. Before this ceiling the allocator only raised an
+    # alert past 100 % and placed the link anyway. Now: the least loaded path that still FITS under
+    # the ceiling wins; if none fits, the link is refused with the figures. 0 = no ceiling (alert
+    # past 100 % only, the previous behaviour).
+    pct = _path_max_load_pct()
+    if pct:
+        fits = [x for x in candidats
+                if not x["capacity_gbps"] or x["load_gbps"] + want_gbps <= x["capacity_gbps"] * pct / 100.0]
+        if not fits:
+            x = candidats[0]
+            return (None, None, None, _t(
+                "service.rdma.path_ceiling_refuse", subnet=x["subnet"],
+                want="%.2f" % want_gbps, load="%.2f" % x["load_gbps"],
+                cap="%.0f" % x["capacity_gbps"], pct=pct))
+        p = fits[0]
+    else:
+        p = candidats[0]
     if p["capacity_gbps"] and p["load_gbps"] + want_gbps > p["capacity_gbps"]:
         db_add_alert(
             f"RDMA : chemin {p['subnet']} sur-souscrit — {p['load_gbps'] + want_gbps:.1f} Gb/s "
@@ -313,6 +374,20 @@ def _alloc_path(src_node_id, dst_node_id, want_gbps):
             f"({p['src']['ifname']} ↔ {p['dst']['ifname']}). Des pertes sont probables.",
             "warning", node_id=src_node_id, kind="net")
     return (p["src"]["addr"], p["dst"]["addr"], p, None)
+
+
+_PATH_MAX_LOAD_PCT_DEFAULT = 85
+
+
+def _path_max_load_pct():
+    """Load ceiling of an RDMA path, in % of its capacity (setting `rdma_path_max_load_pct`).
+    0 disables it. Out-of-range or unreadable values fall back to the default."""
+    try:
+        v = _settings.get("rdma_path_max_load_pct")
+        v = _PATH_MAX_LOAD_PCT_DEFAULT if v in (None, "") else int(float(v))
+    except (TypeError, ValueError):
+        return _PATH_MAX_LOAD_PCT_DEFAULT
+    return v if 0 <= v <= 100 else _PATH_MAX_LOAD_PCT_DEFAULT
 
 
 def _image_for_node(node):
@@ -445,12 +520,29 @@ def _source_flow_def(node, flow):
     monitor._shm_fmt (qui peut diverger des dims réelles). None si introuvable → repli reconstruction."""
     uuid = _bobimxl().flow_id(flow)
     rc, out, _ = node_driver.host_exec(
-        node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null" % uuid, timeout=10)
+        node, "cat %s 2>/dev/null" % _flow_path(uuid, "flow_def.json"), timeout=10)
     s = (out or "").strip()
     return s if s.startswith("{") else None
 
 
 _RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+# A flow id can come from a `flow_def.json` written by a container, and it ends up in a command
+# line run on a node: it is checked where it enters (`_safe_flow_uuid`) and every command names
+# the flow directory through `_flow_path`, which refuses anything else and quotes the result.
+# Kept local on purpose: this service must not require a newer core than its manifest says.
+def _safe_flow_uuid(value):
+    """`value` if it is written as a UUID, else None."""
+    return value if isinstance(value, str) and _RE_UUID.fullmatch(value) else None
+
+
+def _flow_path(uuid, *sub):
+    """Quoted path of the flow directory of `uuid` in the MXL domain (or of a file in it).
+    ValueError if `uuid` is not a UUID."""
+    if _safe_flow_uuid(uuid) is None:
+        raise ValueError("not a flow UUID: %.48r" % (uuid,))
+    return shlex.quote("/".join(("/dev/shm/mxl", uuid + ".mxl-flow") + sub))
 
 
 # Champs que la cible REPRODUIT réellement dans le flux de destination, et sur lesquels une
@@ -541,7 +633,7 @@ def _replica_flow_def(node, uuid):
     if not uuid:
         return False, None
     rc, out, _ = node_driver.host_exec(
-        node, "cat /dev/shm/mxl/%s.mxl-flow/flow_def.json 2>/dev/null || true" % uuid, timeout=10)
+        node, "cat %s 2>/dev/null || true" % _flow_path(uuid, "flow_def.json"), timeout=10)
     if rc != 0:
         return None, None
     txt = (out or "").strip()
@@ -621,12 +713,15 @@ def _flow_fraicheur(node, uuid):
     lue par un autre aller-retour ajouterait le RTT à la mesure."""
     if not (node and uuid):
         return None
-    cmd = ("python3 -c \"import struct,ctypes\n"
-           "class T(ctypes.Structure): _fields_=[('s',ctypes.c_long),('ns',ctypes.c_long)]\n"
-           "t=T(); ctypes.CDLL('libc.so.6').clock_gettime(11, ctypes.byref(t))\n"
-           "b=open('/dev/shm/mxl/%s.mxl-flow/data','rb').read()\n"
-           "print((t.s*10**9+t.ns - struct.unpack_from('<Q',b,208)[0])//10**6)\" 2>/dev/null || true"
-           % uuid)
+    prog = ("import sys,struct,ctypes\n"
+            "class T(ctypes.Structure): _fields_=[('s',ctypes.c_long),('ns',ctypes.c_long)]\n"
+            "t=T(); ctypes.CDLL('libc.so.6').clock_gettime(11, ctypes.byref(t))\n"
+            "b=open(sys.argv[1],'rb').read()\n"
+            "print((t.s*10**9+t.ns - struct.unpack_from('<Q',b,208)[0])//10**6)")
+    try:
+        cmd = "python3 -c %s %s 2>/dev/null || true" % (shlex.quote(prog), _flow_path(uuid, "data"))
+    except ValueError:
+        return None
     try:
         rc, out, _ = node_driver.host_exec(node, cmd, timeout=10)
     except Exception:
@@ -653,6 +748,7 @@ def _flows_fraicheur(node, uuids):
 
     On ne lit que les 216 premiers octets de `data` : l'en-tête suffit, et un flux 1080p pèse des
     mégaoctets qu'il serait absurde de traverser pour huit octets."""
+    uuids = [u for u in (uuids or []) if _safe_flow_uuid(u)]
     if not (node and uuids):
         return {}
     prog = ("import sys,struct,ctypes\n"
@@ -696,6 +792,8 @@ def _source_vivante(src_node, flow, kind=None):
     if not _source_flow_present(src_node, flow):
         return False
     if kind and kind != "video":
+        if _transport() == "daemon":       # the daemon timestamps what its targets receive
+            return _daemon().source_alive(src_node, flow)
         return True
     age = _flow_fraicheur(src_node, _bobimxl().flow_id(flow))
     return True if age is None else age < _SOURCE_STALE_MS
@@ -716,8 +814,8 @@ def _flow_head(node, uuid):
         return None
     try:
         rc, out, _ = node_driver.host_exec(
-            node, "od -An -t u8 -j 200 -N 8 /dev/shm/mxl/%s.mxl-flow/data 2>/dev/null || true"
-                  % shlex.quote(uuid), timeout=10)
+            node, "od -An -t u8 -j 200 -N 8 %s 2>/dev/null || true"
+                  % _flow_path(uuid, "data"), timeout=10)
     except Exception:
         return None
     txt = (out or "").strip()
@@ -741,7 +839,7 @@ def _drop_replica_flow(node, uuid):
     jamais un glob sur /dev/shm/mxl, qui emporterait les flux vivants du nœud."""
     if not uuid:
         return
-    node_driver.host_exec(node, "rm -rf /dev/shm/mxl/%s.mxl-flow" % shlex.quote(uuid), timeout=15)
+    node_driver.host_exec(node, "rm -rf %s" % _flow_path(uuid), timeout=15)
 
 
 def _fmt_from_flow_def(d):
@@ -1099,7 +1197,7 @@ def _flow_identities(node, uuids):
     → None si la mesure est IMPOSSIBLE (nœud injoignable, erreur d'agent), {} si aucun de ces flux
     n'existe. La vigie ne conclut rien ni de l'un ni de l'autre : seule une identité PRÉSENTE et
     DIFFÉRENTE de celle suivie déclenche quelque chose — un hoquet d'agent ne peut donc rien relancer."""
-    uuids = [u for u in (uuids or []) if u]
+    uuids = [u for u in (uuids or []) if _safe_flow_uuid(u)]
     if not (node and uuids):
         return {}
     cmd = ("cd /dev/shm/mxl 2>/dev/null && stat -c '%%n %%i %%W' %s 2>/dev/null; true"
@@ -1253,7 +1351,7 @@ def _source_flow_present(src_node, flow):
     try:
         uuid = _bobimxl().flow_id(flow)
         rc, out, _ = node_driver.host_exec(
-            src_node, "test -d /dev/shm/mxl/%s.mxl-flow && echo y || true" % uuid, timeout=10)
+            src_node, "test -d %s && echo y || true" % _flow_path(uuid), timeout=10)
         return (out or "").strip() == "y"
     except Exception:
         return False
@@ -1371,6 +1469,9 @@ def _etablir_verrouille(link_id):
         db_add_alert(f"Lien RDMA #{link_id} ({flow} → {dst_node.get('name') or dst_node.get('host')}) : {msg}", "error", kind="net")
         log.warning("RDMA #%s échec : %s", link_id, msg)
 
+    if _transport() == "daemon":
+        return _daemon().establish(link, src_node, dst_node, _fail)
+
     try:
         # 0) Idempotence : purge d'éventuels conteneurs d'une tentative précédente. `_etablir` est
         # rejouable (auto-heal / changement de format) et les noms tgt/ini sont fixes par lien —
@@ -1435,7 +1536,11 @@ def _etablir_verrouille(link_id):
         try:
             _uuid = flow if _RE_UUID.match(flow or "") else None
             _src_def = json.loads(flow_json)
-            _flow_uuid = _src_def.get("id") or _uuid
+            _flow_uuid = _safe_flow_uuid(_src_def.get("id"))
+            if _flow_uuid is None and _src_def.get("id"):
+                log.warning("RDMA #%s: flow id of the source definition ignored, not a UUID (%.48r)",
+                            link_id, _src_def.get("id"))
+            _flow_uuid = _flow_uuid or _uuid
             _presente, _dst_def = _replica_flow_def(dst_node, _flow_uuid)
             _motif = None
             if _presente:
@@ -1651,6 +1756,10 @@ def arreter_replication(link_id):
         return False
     src_node = db_get_node(link["src_node_id"])
     dst_node = db_get_node(link["dst_node_id"])
+    if _transport() == "daemon":
+        # The daemons remove the link (paced) and drop the replica; nothing below applies.
+        _daemon().stop_link(link, src_node, dst_node)
+        src_node = dst_node = None
     if dst_node:
         node_driver.container_action(dst_node, _tgt_name(link_id), "destroy")
         if _replique_supprimable(link):
@@ -1676,6 +1785,10 @@ def arreter_replication(link_id):
 
 def statut_lien(link):
     """Liveness live d'un lien (dict DB) : statut des conteneurs target/initiator."""
+    if _transport() == "daemon":
+        st = _daemon().link_status(link)
+        if st is not None:          # None: unknown to the daemons, maybe still on its containers
+            return st
     dst_node = db_get_node(link["dst_node_id"])
     src_node = db_get_node(link["src_node_id"])
     t = node_driver.container_status(dst_node, _tgt_name(link["id"])).get("status") if dst_node else "absent"
@@ -1780,6 +1893,8 @@ def verifier_liens():
       • 'running' → conteneur tombé : 'error' si la source est toujours là (vrai problème), sinon
                     'waiting' (le producteur a disparu, on reprendra). Puis propagation de FORMAT."""
     ensure_generation_watcher()     # détection RAPIDE d'un flux recréé (cf. la vigie plus haut)
+    if _transport() == "daemon":
+        _daemon().new_tick()        # one re-establishment per daemon per pass (no bursts)
     now = time.monotonic()
     for l in db_list_rdma_links():
         lid, flow, status = l["id"], l["src_flow"], l.get("status")
@@ -2692,6 +2807,8 @@ def readiness_for_node(node_id):
                         warnings.append(_t("service.rdma.ready.prefix_overlap",
                                            ifname=i["ifname"], cidr=cidr,
                                            sub_autre=autre["subnet"], autre=autre["ifname"]))
+    for rdma_if, st_if in rdma_shares_card_with_2110(node_id):
+        warnings.append(_t("service.rdma.ready.shares_card_2110", rdma=rdma_if, st2110=st_if))
     if (_stats.get(node_id) or {}).get("cm_wedged"):
         reasons.append(_t("service.rdma.ready.cm_wedged"))
     active = [d for d in devs if str(d.get("state", "")).upper() == "ACTIVE"]
@@ -2699,6 +2816,8 @@ def readiness_for_node(node_id):
         reasons.append(_t("service.rdma.ready.no_device"))
     elif not active:
         reasons.append(_t("service.rdma.ready.link_down"))
+    if _transport() == "daemon":
+        warnings.extend(_daemon().readiness_warnings(node_id))
     return {"ready": bool(addr and active and not (_stats.get(node_id) or {}).get("cm_wedged")), "reasons": reasons, "warnings": warnings,
             "addr": addr, "addrs": ifs, "devices": devs}
 
