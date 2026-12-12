@@ -1404,8 +1404,14 @@ def _fmt_label(f):
         return str(f.get("bobi_anc_format") or "ANC")
     if not (f.get("width") and f.get("height")):
         return ""
-    return (f"{f.get('width')}x{f.get('height')}{f.get('scan') or ''}@{f.get('fps') or '?'}"
-            f" {f.get('bit_depth')}b {f.get('chroma') or ''}").strip()
+    # Le NOM du format vient de la source unique (`app/video_formats.label`), qui rend d'abord le
+    # préréglage du site quand le format en est un. ⚠ `fps` est ici la `grain_rate` du flowDef,
+    # donc une cadence de TRAMES : sans `from_frame_rate` un lien 1080i50 s'affichait
+    # « 1920x1080i@25 » — l'écart n'était pas typographique mais numérique.
+    from app import video_formats as _vf
+    nom = _vf.label(_vf.from_frame_rate({"w": f.get("width"), "h": f.get("height"),
+                                         "scan": f.get("scan"), "fps": f.get("fps")}))
+    return (f"{nom} {f.get('bit_depth')}b {f.get('chroma') or ''}").strip()
 
 
 _etablir_locks = {}                      # link_id -> Lock (un établissement à la fois par lien)
